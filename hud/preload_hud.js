@@ -3000,7 +3000,7 @@
         </div>
 
         <div class="gn-set-row">
-          <div class="gn-set-label"><span>👁 透明度</span><span class="gn-mono" data-gn-val="opacity">${curOpacity}%</span></div>
+          <div class="gn-set-label"><span>👁 不透明度</span><span class="gn-mono" data-gn-val="opacity">${curOpacity}%</span></div>
           <input type="range" class="gn-range" min="35" max="100" step="5" value="${curOpacity}" data-gn-range="opacity" />
         </div>
 
