@@ -128,10 +128,17 @@ cd antigravity-observer
 3. 校验并通过 `src/asar_patcher.js` 安全重写 `app.asar` 末尾注入块（不破坏原有汉化与主体代码）；
 4. 自动重新启动 Antigravity。
 
-#### 方式 2：命令行安装（Windows / macOS / Linux 通用）
+#### 方式 2：macOS 无损原生安装（推荐，不修改 `Antigravity.app`）
+macOS 版 `Antigravity.app` 启用了 `ElectronAsarIntegrity` 签名保护，不能直接改写 `app.asar`。请使用原生外置浮层脚本一键部署（需要 macOS 13+、Node.js 18+ 与 Xcode 命令行工具 `xcode-select --install`）：
+```bash
+zsh macos/install.sh
+```
+脚本会自动同步 Sidecar 资源、编译通用二进制到 `~/Applications/GeminiNekoObserver.app` 并配置登录自启，随后即可在顶部菜单栏看到 **🐱** 图标与桌宠挂件（默认开启「智能跟随」，Antigravity 最小化时自动停靠桌面常驻；详见 [macos/README.md](./macos/README.md)）。
+
+#### 方式 3：命令行安装（Windows / Linux，或 macOS 仅安装 Sidecar）
 
 ```bash
-# 1. 标准安装：部署 Sidecar 资源 + 构建并尝试写入 app.asar
+# 1. 标准安装：部署 Sidecar 资源 + 构建并尝试写入 app.asar（macOS 会自动跳过 ASAR 修改并提示走 macos/install.sh）
 node setup.cjs
 ```
 
@@ -220,7 +227,8 @@ git pull origin main
 
 ### 如何安全卸载？
 - **Windows**：直接双击 [`双击卸载观察窗补丁.bat`](./双击卸载观察窗补丁.bat)。
-- **命令行**：
+- **macOS**：运行 `zsh macos/uninstall.sh`（连同配置与 Sidecar 一并清理可加 `--all`），或直接点菜单栏 **🐱 → 卸载 Gemini 猫娘观察台…**。
+- **命令行（Windows / Linux）**：
   ```bash
   node setup.cjs --uninstall --kill --relaunch
   ```
@@ -257,6 +265,12 @@ git pull origin main
 ├── hud/
 │   ├── main_bridge.js               # Electron 主进程桥接、配置迁移持久化、多项目待确认采集、自定义资源选择与 RPC 兜底
 │   └── preload_hud.js               # 渲染层注入：右下角 Gemini 猫娘挂件、确认提醒气泡、右键详情卡与观察弹窗
+├── macos/
+│   ├── Sources/main.swift           # macOS 无损外置浮层（NSPanel 透明点击穿透、3 模式窗口跟随、菜单栏、原生选图/选音）
+│   ├── bridge_server.cjs            # macOS Electron IPC 垫片与活跃会话自动识别桥接服务
+│   ├── hud.html                     # WKWebView 宿主页面（命中区同步、深浅主题联动）
+│   ├── build.sh / install.sh / uninstall.sh
+│   └── README.md                    # macOS 版说明文档
 ├── sidecars/neko-cockpit/
 │   ├── sidecar.json                 # Sidecar 清单 (AUX_PANE)
 │   ├── server.cjs                   # 本地观测 HTTP 服务 & Language Server / Transcript 引擎

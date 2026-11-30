@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini Neko HUD</title>
+  <style>
+    :root {
+      --background: #ffffff;
+      --card: rgba(255, 255, 255, 0.96);
+      --foreground: #18181b;
+      --muted-foreground: #64748b;
+      --border: rgba(15, 23, 42, 0.14);
+      color-scheme: light;
+    }
+    html.dark {
+      --background: #14151c;
+      --card: rgba(24, 25, 34, 0.96);
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --border: rgba(255, 255, 255, 0.14);
+      color-scheme: dark;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: transparent !important;
+      color: var(--foreground);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    /* Hide the inline input stats bar on macOS overlay (no Antigravity DOM input box) */
+    #gemini-neko-stats-bar {
+      display: none !important;
+    }
+    /* macOS PingFang SC renders slightly wider than Windows Segoe UI/YaHei: keep card header and section titles on a single line */
+    #gemini-neko-pet-root .gn-panel {
+      width: 332px !important;
+    }
+    #gemini-neko-pet-root .gn-card-title,
+    #gemini-neko-pet-root .gn-card-title > span:first-child {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    #gemini-neko-pet-root .gn-card-head > div:last-child {
+      min-width: 0;
+      flex-shrink: 1;
+    }
+    #gemini-neko-pet-root .gn-card-sec-title,
+    #gemini-neko-pet-root .gn-card-sec-title > span {
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+<script>
+(function () {
+  const TOKEN = '__NEKO_TOKEN__';
+  const BASE = window.location.origin;
+
+  // Apply system appearance initially; Swift also calls __nekoSetTheme(isDark) on live changes
+  function applyTheme(isDark) {
+    document.documentElement.classList.toggle('dark', Boolean(isDark));
+  }
+  const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  applyTheme(mq ? mq.matches : true);
+  if (mq && mq.addEventListener) {
+    mq.addEventListener('change', (e) => applyTheme(e.matches));
+  }
+  window.__nekoSetTheme = applyTheme;
+
+  function postToSwift(payload) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nekoMac) {
+        window.webkit.messageHandlers.nekoMac.postMessage(payload);
+      }
+    } catch {}
+  }
+
+  // Native macOS NSOpenPanel bridge via Swift
+  let pickReqSeq = 1;
+  const pendingPickResolvers = new Map();
+  window.__nekoResolvePick = function (reqId, filePath) {
+    const fn = pendingPickResolvers.get(reqId);
+    if (!fn) return;
+    pendingPickResolvers.delete(reqId);
+    fn(filePath || '');
+  };
+
+  function requestNativePick(kind, frameKey) {
+    return new Promise((resolve) => {
+      const reqId = pickReqSeq++;
+      pendingPickResolvers.set(reqId, resolve);
+      postToSwift({ type: 'pickFile', reqId, kind, frameKey: frameKey || '' });
+    });
+  }
+
+  async function invokeBridge(channel, args, pickedFilePath) {
+    const res = await fetch(`${BASE}/ipc/${encodeURIComponent(channel)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Neko-Token': TOKEN
+      },
+      body: JSON.stringify({
+        args: Array.isArray(args) ? args : [],
+        ...(pickedFilePath ? { pickedFilePath } : {})
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data || !data.ok) {
+      throw new Error((data && data.error) || `Bridge error ${res.status}`);
+    }
+    return data.result;
+  }
+
+  // Minimal Electron shim so unmodified hud/preload_hud.js runs 100% natively in WKWebView!
+  const ipcRenderer = {
+    async invoke(channel, ...args) {
+      if (channel === 'neko-hud:pick-audio') {
+        const picked = await requestNativePick('audio', '');
+        if (!picked) return { ok: false, canceled: true };
+        return invokeBridge(channel, args, picked);
+      }
+      if (channel === 'neko-hud:pick-frame') {
+        const frameKey = args[0] || 'idle';
+        const picked = await requestNativePick('image', frameKey);
+        if (!picked) return { ok: false, canceled: true };
+        return invokeBridge(channel, args, picked);
+      }
+      return invokeBridge(channel, args, '');
+    }
+  };
+
+  window.require = function (mod) {
+    if (mod === 'electron') return { ipcRenderer };
+    throw new Error('Unsupported module in macOS WKWebView: ' + mod);
+  };
+
+  // Suppress default WebView context menu everywhere
+  window.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+  }, false);
+
+  // Sync active conversation ID into window.location.hash so preload_hud.js detects it automatically
+  let lastSyncedConvId = '';
+  async function syncActiveConvFromBridge(force) {
+    try {
+      const res = await fetch(`${BASE}/api/mac/active-conv${force ? '?refresh=1' : ''}`, {
+        headers: { 'X-Neko-Token': TOKEN }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const cid = (data && data.convId) ? String(data.convId).trim().toLowerCase() : '';
+      if (cid && cid !== lastSyncedConvId) {
+        lastSyncedConvId = cid;
+        const targetHash = `#/c/${cid}`;
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash;
+        }
+      }
+    } catch {}
+  }
+  syncActiveConvFromBridge(true);
+  setInterval(() => syncActiveConvFromBridge(false), 1500);
+
+  // ---- Pixel-accurate interactive hit-rect sync to Swift for true click-through ----
+  let pointerDragging = false;
+  let lastHitJson = '';
+  let hitRaf = 0;
+
+  function collectHitState() {
+    const root = document.getElementById('gemini-neko-pet-root');
+    const modalOpen = Boolean(
+      document.querySelector('#gemini-neko-observer-modal.is-open, #gemini-neko-daily-modal.is-open')
+    );
+    const dragging = pointerDragging || Boolean(root && root.classList.contains('is-dragging'));
+    const panelOpen = Boolean(root && root.classList.contains('is-panel-open'));
+    const hasTextInput = Boolean(document.getElementById('gn-custom-dialogue-input'));
+    const allowKeyFocus = modalOpen || (panelOpen && hasTextInput);
+    const rects = [];
+
+    if (root && root.style.display !== 'none') {
+      const rootStyle = getComputedStyle(root);
+      if (rootStyle.display !== 'none' && rootStyle.visibility !== 'hidden') {
+        const pushRect = (el) => {
+          if (!el) return;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none' || parseFloat(cs.opacity) < 0.05) {
+            return;
+          }
+          const r = el.getBoundingClientRect();
+          if (r.width > 1 && r.height > 1) {
+            rects.push({
+              x: Math.round(r.left),
+              y: Math.round(r.top),
+              w: Math.round(r.width),
+              h: Math.round(r.height)
+            });
+          }
+        };
+
+        pushRect(root.querySelector('.gn-avatar-btn'));
+        if (panelOpen) {
+          pushRect(root.querySelector('.gn-panel'));
+        }
+        if (
+          root.classList.contains('is-bubble-open') &&
+          !root.classList.contains('is-bubble-passthrough') &&
+          !panelOpen
+        ) {
+          pushRect(root.querySelector('.gn-thought-hit'));
+        }
+      }
+    }
+
+    return { type: 'hitState', rects, modalOpen, panelOpen, dragging, allowKeyFocus };
+  }
+
+  function flushHitState(force) {
+    hitRaf = 0;
+    const state = collectHitState();
+    const json = JSON.stringify(state);
+    if (force || json !== lastHitJson) {
+      lastHitJson = json;
+      postToSwift(state);
+    }
+  }
+
+  function scheduleHitSync(force) {
+    if (force) {
+      flushHitState(true);
+      return;
+    }
+    if (hitRaf) return;
+    hitRaf = requestAnimationFrame(() => flushHitState(false));
+  }
+
+  window.addEventListener('pointerdown', (e) => {
+    if (e.button === 0 && e.target && e.target.closest && e.target.closest('.gn-avatar-btn')) {
+      pointerDragging = true;
+      scheduleHitSync(true);
+    }
+  }, true);
+
+  const endDrag = () => {
+    if (pointerDragging) {
+      pointerDragging = false;
+      scheduleHitSync(true);
+      setTimeout(() => scheduleHitSync(true), 260);
+    }
+  };
+  window.addEventListener('pointerup', endDrag, true);
+  window.addEventListener('pointercancel', endDrag, true);
+  window.addEventListener('blur', endDrag, true);
+  window.addEventListener('error', (e) => {
+    postToSwift({ type: 'jsError', message: (e && e.message) ? String(e.message) : 'window.error' });
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e && e.reason;
+    postToSwift({ type: 'jsError', message: r && r.message ? String(r.message) : String(r || 'unhandledrejection') });
+  });
+
+  window.addEventListener('resize', () => {
+    scheduleHitSync(false);
+    setTimeout(() => scheduleHitSync(true), 160);
+    setTimeout(() => scheduleHitSync(true), 340);
+  });
+
+  // Also observe DOM mutations & transitions on body to keep hitRects fresh
+  window.addEventListener('DOMContentLoaded', () => {
+    const mo = new MutationObserver(() => scheduleHitSync(false));
+    mo.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style']
+    });
+    document.body.addEventListener('transitionend', () => scheduleHitSync(true), true);
+    setInterval(() => scheduleHitSync(false), 300);
+  });
+
+  // ---- Menu bar action hooks called from Swift ----
+  window.__nekoClosePanel = function () {
+    const root = document.getElementById('gemini-neko-pet-root');
+    if (root && root.classList.contains('is-panel-open')) {
+      document.body.click();
+      setTimeout(() => scheduleHitSync(true), 50);
+    }
+  };
+
+  window.__nekoPoke = function () {
+    const btn = document.querySelector('#gemini-neko-pet-root .gn-avatar-btn');
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    const opts = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, pointerId: 1, pointerType: 'mouse' };
+    btn.dispatchEvent(new PointerEvent('pointerdown', opts));
+    setTimeout(() => {
+      btn.dispatchEvent(new PointerEvent('pointerup', opts));
+      scheduleHitSync(true);
+    }, 60);
+  };
+
+  function ensureCardPanel(cb) {
+    const root = document.getElementById('gemini-neko-pet-root');
+    const btn = document.querySelector('#gemini-neko-pet-root .gn-avatar-btn');
+    if (!root || !btn) return;
+    if (root.classList.contains('is-panel-open')) {
+      const panel = root.querySelector('.gn-panel');
+      if (panel && panel.getAttribute('data-mode') === 'card') {
+        if (cb) cb();
+        setTimeout(() => scheduleHitSync(true), 60);
+        return;
+      }
+      const backBtn = root.querySelector('[data-gn-pet="back-card"]');
+      if (backBtn) backBtn.click();
+      setTimeout(() => {
+        if (cb) cb();
+        setTimeout(() => scheduleHitSync(true), 80);
+      }, 70);
+      return;
+    }
+    btn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+    setTimeout(() => {
+      if (cb) cb();
+      setTimeout(() => scheduleHitSync(true), 80);
+    }, 80);
+  }
+
+  window.__nekoOpenCard = function () {
+    ensureCardPanel(null);
+  };
+
+  window.__nekoOpenSettings = function () {
+    ensureCardPanel(() => {
+      const btn = document.querySelector('#gemini-neko-pet-root [data-gn-pet="open-settings"]');
+      if (btn) btn.click();
+    });
+  };
+
+  window.__nekoOpenObserver = function () {
+    ensureCardPanel(() => {
+      const btn = document.querySelector('#gemini-neko-pet-root [data-gn-pet="open-observer"]');
+      if (btn) btn.click();
+    });
+  };
+
+  window.__nekoOpenDaily = function () {
+    ensureCardPanel(() => {
+      const btn = document.querySelector('#gemini-neko-pet-root [data-gn-pet="open-daily-tokens"]');
+      if (btn) btn.click();
+    });
+  };
+
+  window.__nekoSetVisible = function (visible) {
+    const root = document.getElementById('gemini-neko-pet-root');
+    if (root) {
+      root.style.display = visible ? '' : 'none';
+      scheduleHitSync(true);
+    }
+  };
+})();
+</script>
+<script src="/preload_hud.js?token=__NEKO_TOKEN__"></script>
+</body>
+</html>

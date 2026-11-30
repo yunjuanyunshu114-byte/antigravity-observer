@@ -11,3 +11,5 @@ assets/custom/
 *.prev.*
 .neko-hud-build-*/
 daily_tokens_cache.json
+macos/build/
+.macos_overlay.lock

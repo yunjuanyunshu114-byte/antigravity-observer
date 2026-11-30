@@ -339,6 +339,13 @@ function checkAsarStatus(resourcesDir) {
   return out;
 }
 
+function isMacOverlayInstalled() {
+  if (process.platform !== 'darwin') return false;
+  return fs.existsSync(
+    path.join(os.homedir(), 'Applications', 'GeminiNekoObserver.app', 'Contents', 'MacOS', 'GeminiNekoObserver')
+  );
+}
+
 function checkStatus(resourcesDir) {
   const pluginOk = fs.existsSync(path.join(PLUGIN_DEST_DIR, 'plugin.json'));
   const sidecarOk =
@@ -364,6 +371,7 @@ function checkStatus(resourcesDir) {
     sidecarInstalled: sidecarOk,
     assetsInstalled: assetsOk,
     skillInstalled: skillOk,
+    ...(process.platform === 'darwin' ? { macOverlayInstalled: isMacOverlayInstalled() } : {}),
     asarStatus
   };
   console.log(JSON.stringify(report, null, 2));
@@ -399,12 +407,18 @@ async function runDoctor(args, resourcesDir) {
     {
       id: 'neko_window_hud_patch',
       title: 'In-Window Context Observer & Input Stats Bar ASAR Bridge',
-      status: asarStatus.hudMainPatched && asarStatus.hudPreloadPatched ? 'pass' : (asarStatus.stagedReady ? 'warn' : 'fail'),
-      detail: asarStatus.hudMainPatched && asarStatus.hudPreloadPatched
-        ? `Patched inside app.asar (AG_ZH intact: ${asarStatus.zhLocalizationIntact})`
-        : (asarStatus.stagedReady
-            ? 'Candidate ASAR staged; run 双击安装观察窗补丁.bat while Antigravity is closed to apply.'
-            : 'ASAR bridge not installed yet.')
+      status: process.platform === 'darwin'
+        ? (isMacOverlayInstalled() ? 'pass' : 'warn')
+        : (asarStatus.hudMainPatched && asarStatus.hudPreloadPatched ? 'pass' : (asarStatus.stagedReady ? 'warn' : 'fail')),
+      detail: process.platform === 'darwin'
+        ? (isMacOverlayInstalled()
+            ? 'Native macOS non-invasive overlay installed (~/Applications/GeminiNekoObserver.app); app.asar kept untouched for ElectronAsarIntegrity'
+            : 'macOS uses non-invasive overlay (app.asar is sealed by ElectronAsarIntegrity). Run: zsh macos/install.sh')
+        : (asarStatus.hudMainPatched && asarStatus.hudPreloadPatched
+            ? `Patched inside app.asar (AG_ZH intact: ${asarStatus.zhLocalizationIntact})`
+            : (asarStatus.stagedReady
+                ? 'Candidate ASAR staged; run 双击安装观察窗补丁.bat while Antigravity is closed to apply.'
+                : 'ASAR bridge not installed yet.'))
     },
     ...(diag.contracts || [])
   ];
@@ -445,7 +459,9 @@ async function main() {
     if (fs.existsSync(PLUGIN_DEST_DIR)) {
       fs.rmSync(PLUGIN_DEST_DIR, { recursive: true, force: true });
     }
-    if (resourcesDir && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
+    if (process.platform === 'darwin' && !args.includes('--force-asar-patch')) {
+      console.log("[gemini-neko-cockpit] macOS skips app.asar modification. Run 'zsh macos/uninstall.sh' to remove ~/Applications/GeminiNekoObserver.app and LaunchAgent if installed.");
+    } else if (resourcesDir && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
       const res = buildPatchedAsar(resourcesDir, true);
       if (res.ok) {
         const allowKill = args.includes('--kill');
@@ -476,6 +492,13 @@ async function main() {
   const sidecarRes = installSidecarPlugin();
   console.log('[gemini-neko-cockpit] Sidecar plugin installed:', sidecarRes.pluginDir);
   console.log('  Sidecar pill: [反重力观察窗](sidecar://gemini-neko-cockpit/neko-cockpit/ui.html)');
+
+  if (process.platform === 'darwin' && !args.includes('--sidecar-only') && !args.includes('--force-asar-patch')) {
+    console.log('[gemini-neko-cockpit] macOS Antigravity.app enforces ElectronAsarIntegrity; skipping app.asar patching to keep the app signature intact.');
+    console.log('  To install the non-invasive native macOS Gemini Catgirl overlay, run:');
+    console.log('    zsh macos/install.sh');
+    return;
+  }
 
   if (resourcesDir && !args.includes('--sidecar-only')) {
     const built = buildPatchedAsar(resourcesDir, false);
