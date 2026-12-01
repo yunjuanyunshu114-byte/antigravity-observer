@@ -24,6 +24,16 @@
     const SENDER_UUID_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/a-z0-9_-])/i;
     const FRAME_KEYS = ['idle', 'eat', 'grin', 'xd', 'wait'];
     const BUILTIN_SKINS = ['purple', 'heterochromia', 'sleepwear', 'maid', 'swimsuit', 'rainbow', 'winter'];
+    const BUNDLED_ASSETS_DIR = (() => {
+      try {
+        if (typeof __dirname !== 'string' || !__dirname) return '';
+        const cand = path.resolve(__dirname, '..', 'assets');
+        if (cand.toLowerCase().includes('.asar')) return '';
+        return fs.existsSync(path.join(cand, 'frames', 'idle.webp')) ? cand : '';
+      } catch {
+        return '';
+      }
+    })();
 
     const DEFAULT_ANCHOR = {
       v: 2,
@@ -40,6 +50,7 @@
       size: 112,
       bubbleScale: 1,
       bubbleAutoHideSec: 8,
+      bubbleStyle: 'bars',
       opacity: 1,
       soundEnabled: true,
       soundSet: 'boing',
@@ -152,6 +163,7 @@
       merged.bubbleAutoHideSec = Number.isFinite(bAuto)
         ? (bAuto <= 0 ? 0 : Math.max(3, Math.min(60, Math.round(bAuto))))
         : DEFAULT_PREFS.bubbleAutoHideSec;
+      merged.bubbleStyle = merged.bubbleStyle === 'text' ? 'text' : 'bars';
       const op = Number(merged.opacity);
       merged.opacity = Number.isFinite(op) ? Math.max(0.35, Math.min(1, Math.round(op * 100) / 100)) : 1;
       merged.soundEnabled = merged.soundEnabled !== false;
@@ -223,19 +235,113 @@
       return b64 ? `data:${mime};base64,${b64}` : '';
     }
 
+    function getAssetRootCandidates() {
+      const list = [];
+      const seen = new Set();
+      const add = (dir) => {
+        if (!dir) return;
+        const resolved = path.resolve(dir);
+        const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        if (seen.has(key)) return;
+        seen.add(key);
+        try {
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+            list.push(resolved);
+          }
+        } catch {}
+      };
+      add(BUNDLED_ASSETS_DIR);
+      add(path.join(PLUGIN_DIR, 'assets'));
+      if (process.env.AG_HUB_HOME) {
+        add(path.join(process.env.AG_HUB_HOME, 'plugins', 'gemini-neko-cockpit', 'assets'));
+        add(path.join(process.env.AG_HUB_HOME, 'plugins', 'antigravity-observer', 'assets'));
+      }
+      add(path.join(os.homedir(), '.ag-plugin-hub', 'plugins', 'gemini-neko-cockpit', 'assets'));
+      add(path.join(os.homedir(), '.ag-plugin-hub', 'plugins', 'antigravity-observer', 'assets'));
+      return list;
+    }
+
+    function resolveBundledAssetPath(...segments) {
+      for (const root of getAssetRootCandidates()) {
+        const candidate = path.join(root, ...segments);
+        try {
+          if (fs.existsSync(candidate)) return candidate;
+        } catch {}
+      }
+      return path.join(PLUGIN_DIR, 'assets', ...segments);
+    }
+
+    let lastAssetsSyncAt = 0;
+
+    function syncBundledAssetsIfNeeded() {
+      try {
+        const destRoot = path.join(PLUGIN_DIR, 'assets');
+        const now = Date.now();
+        if (lastAssetsSyncAt > 0 && now - lastAssetsSyncAt < 10000 && fs.existsSync(path.join(destRoot, 'frames', 'idle.webp'))) {
+          return;
+        }
+        const destKey = process.platform === 'win32' ? path.resolve(destRoot).toLowerCase() : path.resolve(destRoot);
+        const srcRoot = BUNDLED_ASSETS_DIR || getAssetRootCandidates().find((r) => {
+          const rk = process.platform === 'win32' ? path.resolve(r).toLowerCase() : path.resolve(r);
+          return rk !== destKey;
+        }) || '';
+        if (!srcRoot) return;
+        const srcKey = process.platform === 'win32' ? path.resolve(srcRoot).toLowerCase() : path.resolve(srcRoot);
+        if (srcKey === destKey) return;
+
+        const relFiles = [['logo.png']];
+        for (const name of FRAME_KEYS) {
+          relFiles.push(['frames', `${name}.webp`]);
+        }
+        for (const skinId of BUILTIN_SKINS) {
+          if (skinId === 'purple') continue;
+          for (const name of FRAME_KEYS) {
+            relFiles.push(['skins', skinId, `${name}.webp`]);
+          }
+        }
+        for (const name of SOUND_FILES) {
+          relFiles.push(['sounds', `${name}.wav`]);
+        }
+
+        for (const segs of relFiles) {
+          try {
+            const srcFile = path.join(srcRoot, ...segs);
+            if (!fs.existsSync(srcFile)) continue;
+            const srcSt = fs.statSync(srcFile);
+            if (!srcSt.isFile() || srcSt.size <= 0) continue;
+            const destFile = path.join(destRoot, ...segs);
+            let needCopy = true;
+            try {
+              if (fs.existsSync(destFile)) {
+                const destSt = fs.statSync(destFile);
+                if (destSt.isFile() && destSt.size === srcSt.size) needCopy = false;
+              }
+            } catch {}
+            if (!needCopy) continue;
+            fs.mkdirSync(path.dirname(destFile), { recursive: true });
+            fs.copyFileSync(srcFile, destFile);
+          } catch {}
+        }
+        lastAssetsSyncAt = Date.now();
+      } catch {}
+    }
+
+    syncBundledAssetsIfNeeded();
+
     function loadBootAssets(prefs) {
+      syncBundledAssetsIfNeeded();
       const builtinSkins = {};
       for (const skinId of BUILTIN_SKINS) {
         builtinSkins[skinId] = {};
       }
       for (const name of FRAME_KEYS) {
-        const purplePath = path.join(PLUGIN_DIR, 'assets', 'frames', `${name}.webp`);
+        const purplePath = resolveBundledAssetPath('frames', `${name}.webp`);
         const purpleUrl = readImageDataUrl(purplePath, 2 * 1024 * 1024);
         if (purpleUrl) builtinSkins.purple[name] = purpleUrl;
 
         for (const skinId of BUILTIN_SKINS) {
           if (skinId === 'purple') continue;
-          const skinPath = path.join(PLUGIN_DIR, 'assets', 'skins', skinId, `${name}.webp`);
+          const skinPath = resolveBundledAssetPath('skins', skinId, `${name}.webp`);
           const skinUrl = readImageDataUrl(skinPath, 2 * 1024 * 1024);
           if (skinUrl) builtinSkins[skinId][name] = skinUrl;
           else if (purpleUrl) builtinSkins[skinId][name] = purpleUrl;
@@ -260,7 +366,7 @@
 
       const sounds = {};
       for (const name of SOUND_FILES) {
-        const sp = path.join(PLUGIN_DIR, 'assets', 'sounds', `${name}.wav`);
+        const sp = resolveBundledAssetPath('sounds', `${name}.wav`);
         const b64 = readBase64Asset(sp, 2 * 1024 * 1024);
         if (b64) {
           sounds[name] = b64;
@@ -299,7 +405,8 @@
     function findSidecarServerInfo() {
       const candidates = [
         RUNTIME_PTR_PATH,
-        path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json')
+        path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json'),
+        path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'ag-hub-ext-gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json')
       ];
       for (const p of candidates) {
         const info = readJsonSafe(p);
