@@ -111,7 +111,8 @@ function isPidAlive(pid) {
 function findRunningSidecar() {
   const candidates = [
     path.join(PLUGIN_DIR, 'runtime_server.json'),
-    path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json')
+    path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json'),
+    path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'ag-hub-ext-gemini-neko-cockpit', 'neko-cockpit', 'data', 'server_info.json')
   ];
   for (const fp of candidates) {
     const info = readJsonSafe(fp);
