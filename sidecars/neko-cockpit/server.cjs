@@ -5405,6 +5405,7 @@ class AgyCockpitServer {
       }
 
       parsedSidecarManifest.command = process.execPath.replace(/\\/g, '/');
+      parsedSidecarManifest.args = [destServerPath];
       try {
         writeFileAtomic(path.join(pluginDir, 'plugin.json'), fileBuffers.get('plugin.json'));
         writeFileAtomic(path.join(pluginDir, 'README.md'), fileBuffers.get('README.md'));
@@ -7977,6 +7978,8 @@ class AgyCockpitServer {
 }
 
 if (require.main === module) {
+  // The host launches us inside the installed plugin. Release its Windows CWD lock.
+  if (process.platform === 'win32') process.chdir(os.homedir());
   const instance = new AgyCockpitServer();
   instance.start().catch((err) => {
     console.error('[agy-cockpit] Fatal startup error:', err);

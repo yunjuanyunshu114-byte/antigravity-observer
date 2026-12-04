@@ -151,8 +151,6 @@ node setup.cjs
 # Antigravity 未安装在默认路径时，手动指定其 resources 目录：
 node setup.cjs --install-dir "D:\Programs\Antigravity\resources"
 
-# 仅安装 Sidecar 侧栏（不改动客户端 app.asar，适合只想用右侧伴生面板的用户）：
-node setup.cjs --sidecar-only
 ```
 
 ### 第三步：安装状态校验
@@ -219,12 +217,16 @@ git pull origin main
 随后直接再次双击 [`双击安装观察窗补丁.bat`](./双击安装观察窗补丁.bat)（或执行 `node setup.cjs --kill --relaunch`）即可，原有的自定义形象、气泡台词、大小与音量设置会自动保留。
 
 ### 如何安全卸载？
-- **Windows**：直接双击 [`双击卸载观察窗补丁.bat`](./双击卸载观察窗补丁.bat)。
+- **Windows 只需运行本仓库的 [双击卸载观察窗补丁.bat](./双击卸载观察窗补丁.bat)**。不再区分观察窗和插件：一次移除 HUD、Sidecar、Skill、插件安装目录和本插件专属的运行数据。旧版已卸载一半也可以直接运行，不必重装。
 - **命令行**：
   ```bash
   node setup.cjs --uninstall --kill --relaunch
   ```
-卸载程序会自动清理 `GEMINI_NEKO_HUD` 注入代码与 Sidecar 插件目录，**原有官方文件及中文汉化补丁均不会受到任何损坏**。
+两个 BAT 均会在确认后关闭并重启目标客户端，请先保存工作。命令行不加 `--kill --relaunch` 时，请自行完全退出并重开客户端。非默认安装请追加 `--install-dir "实际的 resources 目录"`；显式目录错误时不会回退到另一套安装。
+
+**旧版报 `EPERM` / `unlinkat ... sidecars\neko-cockpit`？** 退出窗口后，旧版 `node server.cjs` 仍可能占用工作目录。新版卸载 BAT 会核对实际持有该目录的 Node 服务和启动参数，关闭匹配进程，并检查插件安装目录及专属缓存目录已不存在。若仍有其他程序占用，脚本会报错并给出路径，不会假报成功。请不要再运行桌面 v1.4.0 解压目录的旧 BAT，或单独复制新 BAT 搭配旧 `setup.cjs` 使用。
+
+**清理边界**：清除插件目录内的运行指针、日志索引、每日 Token 缓存，以及 `sidecar_data` 中本插件的专属数据（含临时目录回退位置）。若有 `hud_prefs.json` 或自定义图片，会在删除前单独备份到配置目录的 `plugin-backups/gemini-neko-cockpit/`，脚本会打印路径。不会清空宿主共享的 Electron/浏览器存储、会话或其他插件，不删除宿主归档备份。`--check` 是安装健康检查，卸载后返回非零是预期结果。
 
 ### 常见问题排查 (FAQ)
 1. **Antigravity 客户端更新版本后，猫娘挂件消失了？**
@@ -264,7 +266,7 @@ git pull origin main
 ├── setup.cjs                        # 安装 / 暂存 / 状态检查 / 自检 / 卸载主程序
 ├── LICENSE                          # MIT 开源许可证
 ├── 双击安装观察窗补丁.bat             # Windows 一键安装脚本
-└── 双击卸载观察窗补丁.bat             # Windows 一键卸载脚本
+└── 双击卸载观察窗补丁.bat                   # 一次卸载宿主 HUD、插件和专属缓存
 ```
 
 ---

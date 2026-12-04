@@ -1,0 +1,9 @@
+# pack-refs with: peeled fully-peeled sorted 
+b370d760ef80d84228512dbc218d6ea5ceb6db28 refs/remotes/origin/macos
+f5059e9589a39c5c04eee1f2f033476aaa110ad3 refs/remotes/origin/main
+97cde1c9da67a91f5a221da07df2adf3583b38f2 refs/tags/v1.2.0
+^3ba54b3e4af1326a1a9f468cc9dfd40da954d3e4
+4d9f439e2917f92b992824be9a76765a7f20d1fa refs/tags/v1.3.0
+^284350a618b4a8d4c4a5e499330823df5be2edaa
+66e888295f97cb2a72508bbd6632fd3c635634d9 refs/tags/v1.4.0
+^f5059e9589a39c5c04eee1f2f033476aaa110ad3

@@ -1,0 +1,3 @@
+fix(setup): 修复 Windows Sidecar 占用导致的插件卸载残留
+
+观察窗与插件统一安装和卸载。移除原有 --sidecar-only 入口；使用新 BAT 或默认安装命令。

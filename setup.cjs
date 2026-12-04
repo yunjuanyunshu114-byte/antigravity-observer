@@ -4,9 +4,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const http = require('node:http');
+const { createHash } = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
 const { readAsarLayout, patchAsarArchive, validateAsarCandidate } = require('./src/asar_patcher');
+const { planCleanup, stopSidecars, purge } = require('./src/plugin_cleanup');
 
 const REPO_ROOT = __dirname;
 const PLUGIN_ID = 'gemini-neko-cockpit';
@@ -31,13 +32,17 @@ function resolveNodeExecutable() {
 }
 
 function resolveAntigravityResourcesDir(explicitDir) {
-  if (explicitDir && fs.existsSync(path.join(explicitDir, 'app.asar'))) return explicitDir;
+  if (explicitDir) {
+    const dir = path.resolve(explicitDir);
+    fs.accessSync(path.join(dir, 'app.asar'), fs.constants.R_OK);
+    return dir;
+  }
   const candidates = [];
   if (process.platform === 'win32') {
     const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     candidates.push(
       path.join(localApp, 'Programs', 'antigravity', 'resources'),
-      path.join(localApp, 'Programs', 'Antigravity', 'resources')
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'resources')
     );
   } else if (process.platform === 'darwin') {
     candidates.push('/Applications/Antigravity.app/Contents/Resources');
@@ -54,25 +59,17 @@ function resolveAntigravityResourcesDir(explicitDir) {
   return '';
 }
 
-function isAntigravityRunning() {
-  if (process.platform !== 'win32') return false;
-  try {
-    const out = execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-Command', "(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count"],
-      { encoding: 'utf8', timeout: 4000 }
-    ).trim();
-    return parseInt(out, 10) > 0;
-  } catch {
-    return false;
-  }
-}
-
-function killAntigravityWindows() {
-  if (process.platform !== 'win32') return;
-  try {
-    execFileSync('taskkill.exe', ['/f', '/im', 'Antigravity.exe', '/t'], { stdio: 'ignore', timeout: 6000 });
-  } catch {}
+function closeTargetHost(resourcesDir) {
+  if (process.platform !== 'win32' || !resourcesDir) return;
+  const exe = path.join(path.dirname(resourcesDir), 'Antigravity.exe');
+  const script = `$ErrorActionPreference = 'Stop'
+    $target = @(Get-Process -Name Antigravity -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:NEKO_HOST_EXE })
+    foreach ($p in $target) {
+      if (!$p.HasExited) { taskkill.exe /PID $p.Id /T /F | Out-Null; if (!$p.WaitForExit(5000)) { throw "Host did not exit: $($p.Id)" } }
+    }`;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, NEKO_HOST_EXE: exe }, windowsHide: true, timeout: 20000
+  });
 }
 
 function relaunchAntigravityWindows(resourcesDir) {
@@ -87,27 +84,13 @@ function relaunchAntigravityWindows(resourcesDir) {
 
 function stripHudMarkers(text) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\n?${esc(HUD_BEGIN)}[\\s\\S]*?${esc(HUD_END)}\\n?`, 'g');
-  return String(text || '').replace(re, '').trimEnd();
-}
-
-function restartRunningSidecarServer() {
-  const killedPids = new Set();
-  const ptrCandidates = [
-    path.join(PLUGIN_DEST_DIR, 'runtime_server.json'),
-    path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', PLUGIN_ID, 'neko-cockpit', 'data', 'server_info.json')
-  ];
-  for (const fp of ptrCandidates) {
-    try {
-      if (!fs.existsSync(fp)) continue;
-      const info = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const pid = Number(info && info.pid);
-      if (pid > 0 && pid !== process.pid && !killedPids.has(pid)) {
-        process.kill(pid, 'SIGTERM');
-        killedPids.add(pid);
-      }
-    } catch {}
-  }
+  const re = new RegExp(`^${esc(HUD_BEGIN)}\\r?$[\\s\\S]*?^${esc(HUD_END)}\\r?$`, 'gm');
+  const cleaned = text.replace(re, block => {
+    if (block.indexOf(HUD_BEGIN, HUD_BEGIN.length) !== -1) throw new Error('Nested HUD markers; archive unchanged');
+    return '';
+  });
+  if (cleaned.includes(HUD_BEGIN) || cleaned.includes(HUD_END)) throw new Error('Incomplete HUD markers; archive unchanged');
+  return cleaned;
 }
 
 function installSidecarPlugin() {
@@ -174,6 +157,7 @@ function installSidecarPlugin() {
     fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'neko-cockpit', 'sidecar.json'), 'utf8')
   );
   sidecarManifest.command = nodeBin;
+  sidecarManifest.args = [path.join(SIDECAR_DEST_DIR, 'server.cjs')];
   fs.writeFileSync(
     path.join(SIDECAR_DEST_DIR, 'sidecar.json'),
     JSON.stringify(sidecarManifest, null, 2) + '\n',
@@ -187,8 +171,24 @@ function installSidecarPlugin() {
     );
   }
 
-  restartRunningSidecarServer();
   return { nodeBin, pluginDir: PLUGIN_DEST_DIR, sidecarDir: SIDECAR_DEST_DIR };
+}
+
+const HUD_FILES = ['dist/main.js', 'dist/preload.js'];
+
+function inspectHud(asarPath) {
+  const { files } = readAsarLayout(asarPath);
+  return HUD_FILES.map(name => {
+    const body = files.get(name)?.body;
+    if (!body) throw new Error(`Cannot verify ${name} in ${asarPath}`);
+    const text = body.toString('utf8');
+    stripHudMarkers(text); // Never interpret an unmatched marker as a clean host.
+    return text.includes(HUD_BEGIN);
+  });
+}
+
+function sha256(file) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
 function buildPatchedAsar(resourcesDir, stripOnly = false) {
@@ -201,34 +201,21 @@ function buildPatchedAsar(resourcesDir, stripOnly = false) {
     return { ok: false, error: `app.asar not found in ${resourcesDir}` };
   }
 
-  const mainBridge = fs.readFileSync(path.join(REPO_ROOT, 'hud', 'main_bridge.js'), 'utf8').trim();
-  const preloadHud = fs.readFileSync(path.join(REPO_ROOT, 'hud', 'preload_hud.js'), 'utf8').trim();
-
   const buildDir = fs.mkdtempSync(path.join(resourcesDir, '.neko-hud-build-'));
   try {
     const sourceCopy = path.join(buildDir, 'source.asar');
     fs.copyFileSync(asarPath, sourceCopy);
-    if (!fs.existsSync(nekoBakPath) && !fs.existsSync(zhBakPath)) {
-      fs.copyFileSync(asarPath, nekoBakPath);
+    if (!stripOnly && !fs.existsSync(nekoBakPath) && !fs.existsSync(zhBakPath)) {
+      fs.copyFileSync(sourceCopy, nekoBakPath, fs.constants.COPYFILE_EXCL);
     }
     const candidatePath = path.join(buildDir, 'candidate.asar');
 
-    const modifierMap = new Map([
-      [
-        'dist/main.js',
-        (orig) => {
-          const cleaned = stripHudMarkers(orig);
-          return stripOnly ? cleaned + '\n' : cleaned + '\n\n' + mainBridge + '\n';
-        }
-      ],
-      [
-        'dist/preload.js',
-        (orig) => {
-          const cleaned = stripHudMarkers(orig);
-          return stripOnly ? cleaned + '\n' : cleaned + '\n\n' + preloadHud + '\n';
-        }
-      ]
-    ]);
+    const modifierMap = new Map(HUD_FILES.map((name, i) => [name, orig => {
+      const clean = stripHudMarkers(orig);
+      if (stripOnly) return clean;
+      const script = ['main_bridge.js', 'preload_hud.js'][i];
+      return clean.trimEnd() + '\n\n' + fs.readFileSync(path.join(REPO_ROOT, 'hud', script), 'utf8').trim() + '\n';
+    }]));
 
     const modified = patchAsarArchive(sourceCopy, candidatePath, modifierMap);
     if (!modified.has('dist/main.js') || !modified.has('dist/preload.js')) {
@@ -249,7 +236,11 @@ function buildPatchedAsar(resourcesDir, stripOnly = false) {
       execFileSync(process.execPath, ['--check', checkPath], { stdio: 'pipe' });
     }
 
-    fs.copyFileSync(candidatePath, stagedPath);
+    if (!inspectHud(candidatePath).every(patched => patched === !stripOnly)) throw new Error('Candidate HUD verification failed');
+    const metadata = { source: sha256(sourceCopy), candidate: sha256(candidatePath), action: stripOnly ? 'remove' : 'install' };
+    fs.writeFileSync(path.join(buildDir, 'stage.json'), JSON.stringify(metadata));
+    fs.renameSync(candidatePath, stagedPath);
+    fs.renameSync(path.join(buildDir, 'stage.json'), stagedPath + '.json');
     return { ok: true, asarPath, stagedPath };
   } finally {
     try {
@@ -267,44 +258,33 @@ function sleepSync(ms) {
   }
 }
 
-function trySwapStagedAsar(asarPath, stagedPath, allowKill) {
+function trySwapStagedAsar(asarPath, stagedPath, retry) {
   if (!fs.existsSync(stagedPath)) return { applied: false, reason: 'No staged asar' };
-  const killed = Boolean(allowKill && isAntigravityRunning());
-  if (killed) {
-    killAntigravityWindows();
+  const meta = JSON.parse(fs.readFileSync(stagedPath + '.json', 'utf8'));
+  if (!['install', 'remove'].includes(meta.action) || sha256(stagedPath) !== meta.candidate) {
+    throw new Error('Invalid staged ASAR. Rerun the original install or uninstall command.');
   }
-  const maxAttempts = allowKill ? 20 : 1;
+  const maxAttempts = retry ? 20 : 1;
   const retryDelayMs = 150;
-  let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const tmpPrev = `${asarPath}.prev.${Date.now()}`;
     try {
-      // On Windows, if Antigravity.exe is running, app.asar is locked and rename/copy will throw EBUSY/EPERM.
-      const fd = fs.openSync(asarPath, 'r+');
-      fs.closeSync(fd);
-      fs.copyFileSync(asarPath, tmpPrev);
-      fs.copyFileSync(stagedPath, asarPath);
-      fs.rmSync(stagedPath, { force: true });
-      fs.rmSync(tmpPrev, { force: true });
-      return { applied: true };
+      if (sha256(asarPath) !== meta.source) throw new Error('Host app.asar changed. Rebuild the patch against this installation.');
+      fs.renameSync(stagedPath, asarPath);
+      break;
     } catch (err) {
-      lastErr = err;
-      try {
-        if (fs.existsSync(tmpPrev)) {
-          fs.copyFileSync(tmpPrev, asarPath);
-          fs.rmSync(tmpPrev, { force: true });
-        }
-      } catch {}
       const code = err && err.code;
       const retryable = code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
       if (attempt < maxAttempts && retryable) {
         sleepSync(retryDelayMs);
         continue;
       }
-      break;
+      if (!retryable) throw err;
+      return { applied: false, reason: `${code}: ${asarPath}`, locked: true };
     }
   }
-  return { applied: false, reason: (lastErr && (lastErr.code || lastErr.message)) || 'Swap failed', locked: true };
+  if (!inspectHud(asarPath).every(patched => patched === (meta.action === 'install'))) throw new Error(`HUD verification failed: ${asarPath}`);
+  fs.rmSync(stagedPath + '.json', { force: true });
+  return { applied: true };
 }
 
 function checkAsarStatus(resourcesDir) {
@@ -333,7 +313,10 @@ function checkAsarStatus(resourcesDir) {
       out.hudPreloadPatched = preloadFile.body.includes(Buffer.from(HUD_BEGIN, 'utf8'));
       out.zhLocalizationIntact = preloadFile.body.includes(Buffer.from('AG_ZH_BEGIN:engine', 'utf8'));
     }
-  } catch {}
+  } catch (err) {
+    out.hudMainPatched = out.hudPreloadPatched = out.zhLocalizationIntact = null;
+    out.error = `${asarPath}: ${err.message}`;
+  }
   return out;
 }
 
@@ -371,7 +354,7 @@ function checkStatus(resourcesDir) {
     asarStatus
   };
   console.log(JSON.stringify(report, null, 2));
-  if (!pluginOk || !sidecarOk || !assetsOk || !skillOk) process.exitCode = 1;
+  if (!pluginOk || !sidecarOk || !assetsOk || !skillOk || asarStatus.error) process.exitCode = 1;
 }
 
 async function runDoctor(args, resourcesDir) {
@@ -430,7 +413,11 @@ async function runDoctor(args, resourcesDir) {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.some(arg => ['--uninstall-hud', '--uninstall-plugin', '--sidecar-only'].includes(arg))) {
+    throw new Error('已取消独立组件操作：安装请运行 双击安装观察窗补丁.bat，完整卸载请运行 双击卸载观察窗补丁.bat。');
+  }
   const idxDir = args.indexOf('--install-dir');
+  if (idxDir >= 0 && (!args[idxDir + 1] || args[idxDir + 1].startsWith('--'))) throw new Error('--install-dir requires a resources directory');
   const explicitDir = idxDir !== -1 ? args[idxDir + 1] : '';
   const resourcesDir = resolveAntigravityResourcesDir(explicitDir);
 
@@ -445,20 +432,24 @@ async function main() {
   }
 
   if (args.includes('--uninstall')) {
-    restartRunningSidecarServer();
-    if (fs.existsSync(PLUGIN_DEST_DIR)) {
-      fs.rmSync(PLUGIN_DEST_DIR, { recursive: true, force: true });
+    if (!resourcesDir) throw new Error('Host app.asar not found. Use --install-dir "<Antigravity resources>". Plugin files unchanged.');
+    const cleanup = planCleanup(GEMINI_CONFIG_DIR);
+    if (args.includes('--kill')) closeTargetHost(resourcesDir);
+    const asarPath = path.join(resourcesDir, 'app.asar');
+    if (inspectHud(asarPath).some(Boolean)) {
+      const built = buildPatchedAsar(resourcesDir, true);
+      if (!built.ok) throw new Error(built.error);
+      const swap = trySwapStagedAsar(asarPath, built.stagedPath, args.includes('--kill'));
+      if (!swap.applied) throw new Error(`HUD uninstall failed: ${swap.reason}. Plugin files unchanged.`);
     }
-    if (resourcesDir && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
-      const res = buildPatchedAsar(resourcesDir, true);
-      if (res.ok) {
-        const allowKill = args.includes('--kill');
-        const swap = trySwapStagedAsar(res.asarPath, res.stagedPath, allowKill);
-        console.log('[gemini-neko-cockpit] Uninstall ASAR swap:', swap);
-        if (swap.applied && args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir);
-      }
-    }
-    console.log('[gemini-neko-cockpit] Uninstalled cleanly.');
+    // Discard pending installs, including old versions without stage metadata.
+    fs.rmSync(asarPath + '.neko-staged', { force: true });
+    fs.rmSync(asarPath + '.neko-staged.json', { force: true });
+    console.log(`[HUD] Verified: no HUD in main or preload: ${asarPath}`);
+    if (args.includes('--kill')) stopSidecars(cleanup.plugin);
+    purge(cleanup);
+    console.log(`[Plugin] Verified removed: ${cleanup.plugin} and plugin-owned Sidecar data.`);
+    if (args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir);
     return;
   }
 
@@ -466,9 +457,8 @@ async function main() {
     if (!resourcesDir) throw new Error('Antigravity resources directory not found');
     const asarPath = path.join(resourcesDir, 'app.asar');
     const stagedPath = path.join(resourcesDir, 'app.asar.neko-staged');
-    if (!fs.existsSync(stagedPath)) {
-      buildPatchedAsar(resourcesDir, false);
-    }
+    if (!fs.existsSync(stagedPath) || !fs.existsSync(stagedPath + '.json')) throw new Error('No verified staged patch. Rerun the intended install or uninstall command.');
+    if (args.includes('--kill')) closeTargetHost(resourcesDir);
     const swap = trySwapStagedAsar(asarPath, stagedPath, args.includes('--kill'));
     console.log('[gemini-neko-cockpit] Apply staged ASAR:', swap);
     if (!swap.applied) process.exitCode = 1;
@@ -477,11 +467,13 @@ async function main() {
   }
 
   // Default install:
+  if (!resourcesDir) throw new Error('Host not found. Use --install-dir "<Antigravity resources>".');
+  if (args.includes('--kill')) closeTargetHost(resourcesDir);
   const sidecarRes = installSidecarPlugin();
   console.log('[gemini-neko-cockpit] Sidecar plugin installed:', sidecarRes.pluginDir);
   console.log('  Sidecar pill: [反重力观察窗](sidecar://gemini-neko-cockpit/neko-cockpit/ui.html)');
 
-  if (resourcesDir && !args.includes('--sidecar-only')) {
+  {
     const built = buildPatchedAsar(resourcesDir, false);
     if (built.ok) {
       const swap = trySwapStagedAsar(built.asarPath, built.stagedPath, args.includes('--kill'));
@@ -489,7 +481,7 @@ async function main() {
         console.log('[gemini-neko-cockpit] Window HUD & Context Observer ASAR bridge applied!');
         if (args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir);
       } else {
-        console.log('[gemini-neko-cockpit] Antigravity is running; ASAR bridge validated & staged at:');
+        console.log('[gemini-neko-cockpit] ASAR swap failed:', swap.reason, '; validated patch staged at:');
         console.log('  ', built.stagedPath);
         console.log('  Close Antigravity and run `双击安装观察窗补丁.bat` (or `node setup.cjs --apply-staged --kill --relaunch`) to activate the Gemini catgirl widget & context observer.');
         if (args.includes('--kill')) process.exitCode = 1;
