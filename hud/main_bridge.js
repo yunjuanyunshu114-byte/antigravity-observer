@@ -14,6 +14,7 @@
 
     const PLUGIN_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'gemini-neko-cockpit');
     const PREFS_PATH = path.join(PLUGIN_DIR, 'hud_prefs.json');
+    const PROMPT_QUOTA_LOG_PATH = path.join(PLUGIN_DIR, 'prompt_quota_log.json');
     const CUSTOM_ASSETS_DIR = path.join(PLUGIN_DIR, 'assets', 'custom');
     const RUNTIME_PTR_PATH = path.join(PLUGIN_DIR, 'runtime_server.json');
     const DAILY_CACHE_PATH = path.join(PLUGIN_DIR, 'daily_tokens_cache.json');
@@ -1430,6 +1431,39 @@
 
     ipcMain.handle('neko-hud:save-prefs', async (_event, patch) => {
       return savePrefs(patch);
+    });
+
+    ipcMain.handle('neko-hud:record-turn-quota', async (_event, entry) => {
+      try {
+        if (!entry || typeof entry !== 'object') return { ok: false };
+        const convId = String(entry.convId || '').trim().toLowerCase();
+        if (!convId) return { ok: false };
+        let list = [];
+        try {
+          if (fs.existsSync(PROMPT_QUOTA_LOG_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(PROMPT_QUOTA_LOG_PATH, 'utf8'));
+            if (Array.isArray(raw)) list = raw;
+          }
+        } catch {}
+        const nowAt = Number(entry.at) || Date.now();
+        const dup = list.some((r) => r && String(r.convId || '').toLowerCase() === convId && Math.abs((Number(r.at) || 0) - nowAt) < 15000);
+        if (!dup) {
+          list.push({
+            convId,
+            delta5h: typeof entry.delta5h === 'number' ? entry.delta5h : null,
+            deltaWeek: typeof entry.deltaWeek === 'number' ? entry.deltaWeek : null,
+            deltaTokens: Number(entry.deltaTokens) || 0,
+            model: String(entry.model || ''),
+            at: nowAt
+          });
+          if (list.length > 2000) list = list.slice(list.length - 2000);
+          fs.mkdirSync(path.dirname(PROMPT_QUOTA_LOG_PATH), { recursive: true });
+          fs.writeFileSync(PROMPT_QUOTA_LOG_PATH, JSON.stringify(list), 'utf8');
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err.message };
+      }
     });
 
     ipcMain.handle('neko-hud:pick-audio', async (event) => {

@@ -1591,6 +1591,9 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0) {
         const preview = cleanModelPreview(trimmedContent);
         if (preview) {
           entry.lastModelResponse = preview;
+          if (entry.prompts.length > 0) {
+            entry.prompts[entry.prompts.length - 1].aiText = preview.slice(0, 600);
+          }
         }
       }
     }
@@ -3218,6 +3221,8 @@ class AgyCockpitServer {
     this.quotaFetchPromise = null;
     this.lastQuotaSignature = '';
     this.initialBootScanDone = false;
+    this.turnBaselines = this.loadTurnBaselines();
+    this.turnQuotaSyncInFlight = false;
 
     this.diagnosticsState = null;
     this.diagnosticsPromise = null;
@@ -3768,6 +3773,7 @@ class AgyCockpitServer {
         if (anyChanged) {
           this.markTranscriptDirty({ resetSummary: false, saveIndex: true, bumpStateVersion: true });
         }
+        void this.syncTurnQuotaTracking();
       } catch {} finally {
         this.lsTrajectoriesFetchedAtMs = Date.now();
         this.lsTrajectoriesFetchPromise = null;
@@ -4951,6 +4957,165 @@ class AgyCockpitServer {
     if (signature !== this.lastQuotaSignature) {
       this.lastQuotaSignature = signature;
       this.stateVersion += 1;
+    }
+  }
+
+  getQuotaStoragePaths() {
+    const pluginRoot = path.resolve(__dirname, '..', '..');
+    const fallbackRoot = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'gemini-neko-cockpit');
+    const root = fs.existsSync(pluginRoot) ? pluginRoot : fallbackRoot;
+    return {
+      baselinesPath: path.join(root, 'turn_baselines.json'),
+      logPath: path.join(root, 'prompt_quota_log.json')
+    };
+  }
+
+  loadTurnBaselines() {
+    try {
+      const { baselinesPath } = this.getQuotaStoragePaths();
+      if (fs.existsSync(baselinesPath)) {
+        const raw = JSON.parse(fs.readFileSync(baselinesPath, 'utf8'));
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+      }
+    } catch {}
+    return {};
+  }
+
+  saveTurnBaselines() {
+    try {
+      const { baselinesPath } = this.getQuotaStoragePaths();
+      fs.mkdirSync(path.dirname(baselinesPath), { recursive: true });
+      fs.writeFileSync(baselinesPath, JSON.stringify(this.turnBaselines || {}), 'utf8');
+    } catch {}
+  }
+
+  extractQuotaUsedPair(quota) {
+    const groups = Array.isArray(quota && quota.groups) ? quota.groups : [];
+    const activeGrp = groups.find((g) => /gemini/i.test(String((g && g.label) || ''))) || groups[0] || null;
+    const buckets = Array.isArray(activeGrp && activeGrp.buckets) ? activeGrp.buckets : [];
+    const b5 = buckets.find((b) => b && b.windowKind === '5h') || buckets[0] || null;
+    const bw = buckets.find((b) => b && b.windowKind === 'weekly') || null;
+    const readUsed = (b) => {
+      if (!b) return null;
+      if (typeof b.usedPct === 'number') return Math.round(b.usedPct * 100) / 100;
+      if (typeof b.remainingPct === 'number') return Math.round((100 - b.remainingPct) * 100) / 100;
+      return null;
+    };
+    return { used5h: readUsed(b5), usedWeek: readUsed(bw) };
+  }
+
+  appendTurnQuotaLog(record) {
+    try {
+      const { logPath } = this.getQuotaStoragePaths();
+      let list = [];
+      if (fs.existsSync(logPath)) {
+        const raw = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+        if (Array.isArray(raw)) list = raw;
+      }
+      const cid = String(record.convId || '').toLowerCase();
+      const nowAt = Number(record.at) || Date.now();
+      const dup = list.some((r) => {
+        if (!r || String(r.convId || '').toLowerCase() !== cid) return false;
+        if (record.promptIndex && r.promptIndex && Number(r.promptIndex) === Number(record.promptIndex)) return true;
+        return Math.abs((Number(r.at) || 0) - nowAt) < 15000;
+      });
+      if (dup) return;
+      list.push(record);
+      if (list.length > 2000) list = list.slice(list.length - 2000);
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.writeFileSync(logPath, JSON.stringify(list), 'utf8');
+    } catch {}
+  }
+
+  async syncTurnQuotaTracking() {
+    if (this.turnQuotaSyncInFlight) return;
+    this.turnQuotaSyncInFlight = true;
+    try {
+      if (!this.cachedQuota) {
+        await this.refreshQuotaSummary({ maxAgeMs: 10000 });
+      }
+      let baselinesDirty = false;
+      const finishedList = [];
+      for (const entry of this.convCache.values()) {
+        if (!entry || entry.isSubagent || !entry.id) continue;
+        const cid = String(entry.id).toLowerCase();
+        const lsMeta = this.lsTrajectoryMeta.get(cid);
+        const isRunning = Boolean(
+          entry.isThinking ||
+          (lsMeta && (lsMeta.status === 'CASCADE_RUN_STATUS_RUNNING' || lsMeta.status === 'CASCADE_RUN_STATUS_BUSY'))
+        );
+        const hasBase = Boolean(this.turnBaselines[cid]);
+        const baseObj = hasBase ? this.turnBaselines[cid] : null;
+        const curPromptIdx = Number(entry.promptCount) || 0;
+        if (hasBase && curPromptIdx > (Number(baseObj.promptIndex) || 0)) {
+          finishedList.push({ entry, base: baseObj });
+          if (isRunning) {
+            if (!this.cachedQuota || Date.now() - (this.cachedQuota.fetchedAtMs || 0) > 8000) {
+              await this.refreshQuotaSummary({ maxAgeMs: 4000 });
+            }
+            const { used5h, usedWeek } = this.extractQuotaUsedPair(this.cachedQuota);
+            this.turnBaselines[cid] = {
+              convId: cid,
+              promptIndex: curPromptIdx,
+              totalTokens: Number(entry.totalTokens) || 0,
+              used5h,
+              usedWeek,
+              startedAt: Date.now()
+            };
+          } else {
+            delete this.turnBaselines[cid];
+          }
+          baselinesDirty = true;
+        } else if (!hasBase && isRunning) {
+          if (!this.cachedQuota || Date.now() - (this.cachedQuota.fetchedAtMs || 0) > 8000) {
+            await this.refreshQuotaSummary({ maxAgeMs: 4000 });
+          }
+          const { used5h, usedWeek } = this.extractQuotaUsedPair(this.cachedQuota);
+          this.turnBaselines[cid] = {
+            convId: cid,
+            promptIndex: Number(entry.promptCount) || 0,
+            totalTokens: Number(entry.totalTokens) || 0,
+            used5h,
+            usedWeek,
+            startedAt: Date.now()
+          };
+          baselinesDirty = true;
+        } else if (hasBase && !isRunning) {
+          finishedList.push({ entry, base: this.turnBaselines[cid] });
+          delete this.turnBaselines[cid];
+          baselinesDirty = true;
+        }
+      }
+      if (baselinesDirty) {
+        this.saveTurnBaselines();
+      }
+      if (finishedList.length > 0) {
+        const freshQuota = await this.refreshQuotaSummary({ maxAgeMs: 1000 });
+        const { used5h: after5h, usedWeek: afterWeek } = this.extractQuotaUsedPair(freshQuota);
+        for (const { entry, base } of finishedList) {
+          const delta5h = (base.used5h !== null && after5h !== null)
+            ? Math.max(0, Math.round((after5h - base.used5h) * 100) / 100)
+            : null;
+          const deltaWeek = (base.usedWeek !== null && afterWeek !== null)
+            ? Math.max(0, Math.round((afterWeek - base.usedWeek) * 100) / 100)
+            : null;
+          const deltaTokens = Math.max(0, (Number(entry.totalTokens) || 0) - (Number(base.totalTokens) || 0));
+          if (delta5h !== null || deltaWeek !== null || deltaTokens > 0) {
+            this.appendTurnQuotaLog({
+              convId: base.convId,
+              promptIndex: base.promptIndex,
+              delta5h,
+              deltaWeek,
+              deltaTokens,
+              model: 'Gemini Models',
+              at: Date.now(),
+              source: 'sidecar'
+            });
+          }
+        }
+      }
+    } catch {} finally {
+      this.turnQuotaSyncInFlight = false;
     }
   }
 
@@ -6843,12 +7008,78 @@ class AgyCockpitServer {
       return { status: 404, body: { error: 'Conversation not found' } };
     }
     const drift = this.gitCache.computeDriftForConversation(entry);
+    let prompts = [...entry.prompts];
+    let total5hPct = 0;
+    let totalWeekPct = 0;
+    try {
+      const logCandidates = [
+        path.join(__dirname, '..', '..', 'prompt_quota_log.json'),
+        path.join(os.homedir(), '.gemini', 'config', 'plugins', 'gemini-neko-cockpit', 'prompt_quota_log.json')
+      ];
+      const logPath = logCandidates.find((p) => fs.existsSync(p));
+      if (logPath) {
+        const rawLog = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+        if (Array.isArray(rawLog)) {
+          const convLogs = rawLog
+            .filter((r) => r && String(r.convId || '').toLowerCase() === convId)
+            .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+          for (const r of convLogs) {
+            if (typeof r.delta5h === 'number') total5hPct += r.delta5h;
+            if (typeof r.deltaWeek === 'number') totalWeekPct += r.deltaWeek;
+          }
+          total5hPct = Math.round(total5hPct * 100) / 100;
+          totalWeekPct = Math.round(totalWeekPct * 100) / 100;
+          const pTimes = prompts.map((p) => {
+            const t = Date.parse(p.createdAt || '');
+            return Number.isFinite(t) ? t : 0;
+          });
+          prompts = prompts.map((p, idx) => {
+            const startMs = pTimes[idx];
+            const endMs = idx + 1 < pTimes.length && pTimes[idx + 1] > startMs ? pTimes[idx + 1] : Infinity;
+            let q5 = 0;
+            let qw = 0;
+            let qTok = 0;
+            let matched = false;
+            if (startMs > 0 || p.index) {
+              for (const r of convLogs) {
+                if (r.promptIndex && p.index && Number(r.promptIndex) === Number(p.index)) {
+                  matched = true;
+                  if (typeof r.delta5h === 'number') q5 += r.delta5h;
+                  if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
+                  if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
+                  continue;
+                }
+                if (!r.promptIndex && startMs > 0) {
+                  const at = Number(r.at) || 0;
+                  if (at >= startMs - 5000 && at < endMs) {
+                    matched = true;
+                    if (typeof r.delta5h === 'number') q5 += r.delta5h;
+                    if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
+                    if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
+                  }
+                }
+              }
+            }
+            return matched
+              ? {
+                  ...p,
+                  quota5hPct: Math.round(q5 * 100) / 100,
+                  quotaWeekPct: Math.round(qw * 100) / 100,
+                  deltaTokens: qTok
+                }
+              : p;
+          });
+        }
+      }
+    } catch {}
     return {
       status: 200,
       body: {
         id: entry.id,
         checkpointOverview: entry.checkpointOverview,
-        prompts: [...entry.prompts].reverse(),
+        prompts: prompts.reverse(),
+        total5hPct,
+        totalWeekPct,
         missedCommits: drift.missedCommits,
         commitsBehind: drift.commitsBehind
       }
@@ -7941,6 +8172,10 @@ class AgyCockpitServer {
         // Local assembled plugin: skip upstream agy-cockpit remote update overwrite
         this.pluginUpdateTimer = setInterval(() => void this.checkPluginUpdate(false), PLUGIN_UPDATE_CHECK_INTERVAL_MS);
         this.pluginUpdateTimer.unref?.();
+        this.turnQuotaTimer = setInterval(() => {
+          void this.syncTrajectoriesFromLanguageServer(false);
+        }, 5000);
+        this.turnQuotaTimer.unref?.();
         resolve(srv);
       });
     });
@@ -7956,6 +8191,10 @@ class AgyCockpitServer {
   }
 
   async stop() {
+    if (this.turnQuotaTimer) {
+      clearInterval(this.turnQuotaTimer);
+      this.turnQuotaTimer = null;
+    }
     if (this.pluginUpdateTimer) {
       clearInterval(this.pluginUpdateTimer);
       this.pluginUpdateTimer = null;

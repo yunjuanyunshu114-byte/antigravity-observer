@@ -665,20 +665,21 @@
 
     .btn-solid,
     .btn-primary {
-      background: var(--foreground, #ededed);
-      color: var(--background, #0a0a0a);
-      border: 1px solid transparent;
+      background: rgba(148, 163, 184, 0.16);
+      color: var(--foreground, #1e293b);
+      border: 1px solid rgba(148, 163, 184, 0.34);
       border-radius: 6px;
       padding: 5px 11px;
       font-size: 13px;
       font-weight: 500;
       cursor: pointer;
-      transition: opacity 0.12s;
+      transition: background 0.12s, border-color 0.12s;
     }
 
     .btn-solid:hover,
     .btn-primary:hover {
-      opacity: 0.88;
+      background: rgba(148, 163, 184, 0.26);
+      border-color: rgba(148, 163, 184, 0.5);
     }
 
     .btn-outline,
@@ -1396,6 +1397,69 @@
       overflow-y: auto;
     }
 
+    .prompts-scroll {
+      max-height: 380px;
+      padding-right: 4px;
+    }
+    html, body, .shell, .prompts-scroll, .commits-list, .modal-body {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.32);
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(148, 163, 184, 0.55);
+    }
+    .neko-main-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 4px 0 10px;
+      padding: 3px;
+      border-radius: 8px;
+      background: rgba(128, 128, 128, 0.08);
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    }
+    .neko-main-tab {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: var(--muted-foreground, #888888);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.14s, color 0.14s;
+    }
+    .neko-main-tab.is-active {
+      background: var(--card, rgba(255, 255, 255, 0.12));
+      color: var(--foreground, #ededed);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+    }
+
+    .active-card .card-details-slot[data-rev]:not([data-rev="0"]) {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+      background: rgba(128, 128, 128, 0.04);
+    }
+    .active-card .card-details-slot[data-rev]:not([data-rev="0"]) .drawer {
+      border-top: none;
+      margin-top: 0;
+      padding-top: 0;
+    }
+
     .commit-row {
       display: flex;
       align-items: baseline;
@@ -1825,7 +1889,13 @@
         </div>
       </div>
 
+      <div class="neko-main-tabs" id="neko-main-tabs">
+        <button type="button" class="neko-main-tab is-active" data-action="switch-main-tab" data-tab="current">当前对话</button>
+        <button type="button" class="neko-main-tab" data-action="switch-main-tab" data-tab="history">历史记录</button>
+      </div>
+
       <div id="pinned-container"></div>
+      <div id="history-tab-container" style="display:none;"></div>
     </div>
 
     <div class="section-block" id="section-other">
@@ -1944,6 +2014,12 @@
         expandedDetails: new Map(),
         expandedSubagents: new Set(),
         expandedPromptKeys: new Set(),
+        manuallyClosedDetails: new Set(),
+        mainTab: (function () { try { return localStorage.getItem('neko_main_tab') === 'history' ? 'history' : 'current'; } catch { return 'current'; } })(),
+        lastDetailsRefreshMs: 0,
+        showPromptQuota5h: (function () { try { return localStorage.getItem('neko_show_prompt_quota_5h') !== '0'; } catch { return true; } })(),
+        showPromptQuotaWeek: (function () { try { return localStorage.getItem('neko_show_prompt_quota_week') !== '0'; } catch { return true; } })(),
+        promptSort: (function () { try { return localStorage.getItem('neko_prompt_sort') || 'time-desc'; } catch { return 'time-desc'; } })(),
         openHandoffId: null,
         pendingSmartHandoff: null,
         handoffStateByConv: new Map(),
@@ -2743,27 +2819,102 @@
 
         let html = '<div class="drawer">';
 
-        const prompts = Array.isArray(details.prompts) ? details.prompts : [];
-        html += '<div class="drawer-subtitle">User prompts (' + prompts.length + ')</div>';
+        const rawPrompts = Array.isArray(details.prompts) ? details.prompts : [];
+        const sortMode = state.promptSort === 'cost-desc' ? 'cost-desc' : 'time-desc';
+        const hasPromptCost = (p) => (
+          typeof p.quota5hPct === 'number' ||
+          typeof p.quotaWeekPct === 'number' ||
+          (typeof p.deltaTokens === 'number' && p.deltaTokens > 0)
+        );
+        const promptCostScore = (p) => (
+          (Number(p.quota5hPct) || 0) * 10000 +
+          (Number(p.quotaWeekPct) || 0) * 1000 +
+          (Number(p.deltaTokens) || 0) / 1e6
+        );
+        const prompts = [...rawPrompts].sort((a, b) => {
+          if (sortMode === 'cost-desc') {
+            const ha = hasPromptCost(a);
+            const hb = hasPromptCost(b);
+            if (ha !== hb) return ha ? -1 : 1;
+            const diff = promptCostScore(b) - promptCostScore(a);
+            if (Math.abs(diff) > 1e-9) return diff;
+          }
+          return (Number(b.index) || 0) - (Number(a.index) || 0);
+        });
+        const show5h = Boolean(state.showPromptQuota5h);
+        const showWeek = Boolean(state.showPromptQuotaWeek);
+        const totalConvTokens = Number(card.totalTokens) || 0;
+        const convQuotaParts = [];
+        if (show5h && typeof details.total5hPct === 'number' && details.total5hPct > 0) {
+          convQuotaParts.push('5h -' + escapeHtml(String(details.total5hPct)) + '%');
+        }
+        if (showWeek && typeof details.totalWeekPct === 'number' && details.totalWeekPct > 0) {
+          convQuotaParts.push('周 -' + escapeHtml(String(details.totalWeekPct)) + '%');
+        }
+        const convTokSummary = totalConvTokens > 0
+          ? ' · <span class="mono" title="' + escapeHtml(totalConvTokens.toLocaleString('en-US') + ' tok') + '">' + escapeHtml(formatTokens(totalConvTokens)) + '</span>'
+          : '';
+        const convQuotaLabel = convQuotaParts.length > 0
+          ? ' · <span style="color:#6366f1;font-weight:600;">' + convQuotaParts.join(' ') + '</span>'
+          : '';
+        html +=
+          '<div class="drawer-subtitle" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap;margin-bottom:8px;white-space:nowrap;">' +
+            '<span style="overflow:hidden;text-overflow:ellipsis;min-width:0;font-size:11.5px;">' +
+              '(' + prompts.length + ')' + convTokSummary + convQuotaLabel +
+            '</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:7px;flex-shrink:0;">' +
+              '<button type="button" data-action="toggle-prompt-sort" title="切换排序（最新 / 最消耗）" style="font-size:11px;font-weight:600;padding:2px 7px;border-radius:5px;border:1px solid var(--border,rgba(148,163,184,0.35));background:rgba(148,163,184,0.12);color:var(--foreground,#334155);cursor:pointer;line-height:1.3;">' +
+                (sortMode === 'cost-desc' ? '最消耗 ↓' : '最新 ↓') +
+              '</button>' +
+              '<label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;cursor:pointer;user-select:none;color:var(--foreground,#334155);opacity:0.85;">' +
+                '<input type="checkbox" data-action="toggle-prompt-quota-5h" ' + (show5h ? 'checked ' : '') + 'style="margin:0;cursor:pointer;" />' +
+                '<span>5h%</span>' +
+              '</label>' +
+              '<label style="display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:600;cursor:pointer;user-select:none;color:var(--foreground,#334155);opacity:0.85;">' +
+                '<input type="checkbox" data-action="toggle-prompt-quota-week" ' + (showWeek ? 'checked ' : '') + 'style="margin:0;cursor:pointer;" />' +
+                '<span>周%</span>' +
+              '</label>' +
+            '</span>' +
+          '</div>';
         if (prompts.length === 0) {
           html += '<div class="muted">No user prompts recorded.</div>';
         } else {
-          html += '<div class="prompts-scroll" data-scroll-key="' + escapeHtml(card.id + ':prompts') + '">';
+          html += '<div class="prompts-scroll" style="max-height:none;gap:8px;" data-scroll-key="' + escapeHtml(card.id + ':prompts') + '">';
           for (const p of prompts) {
-            const needsExpand = (p.text || '').length > 160 || (p.text || '').split('\n').length > 3;
-            const pKey = card.id + ':' + p.index;
-            const pExpanded = state.expandedPromptKeys.has(pKey);
+            const hasRec = typeof p.quota5hPct === 'number' || typeof p.quotaWeekPct === 'number' || (typeof p.deltaTokens === 'number' && p.deltaTokens > 0);
+            const leftParts = [];
+            if (show5h && typeof p.quota5hPct === 'number') {
+              leftParts.push('<span style="color:#7c3aed;font-weight:600;">5h -' + escapeHtml(String(p.quota5hPct)) + '%</span>');
+            }
+            if (showWeek && typeof p.quotaWeekPct === 'number') {
+              leftParts.push('<span style="color:#7c3aed;font-weight:600;">周 -' + escapeHtml(String(p.quotaWeekPct)) + '%</span>');
+            }
+            if (typeof p.deltaTokens === 'number' && p.deltaTokens > 0) {
+              leftParts.push('<span class="mono" style="color:var(--foreground,#334155);opacity:0.78;" title="' + escapeHtml(p.deltaTokens.toLocaleString('en-US') + ' tok') + '">' + escapeHtml(formatTokens(p.deltaTokens)) + ' tok</span>');
+            }
+            if (!hasRec && (show5h || showWeek)) {
+              leftParts.push('<span style="opacity:.55;">未记录</span>');
+            }
+            const quotaLeftHtml = leftParts.length > 0
+              ? '<span style="font-size:11px;display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;">' + leftParts.join(' · ') + '</span>'
+              : '';
+            const aiPreview = typeof p.aiText === 'string' ? p.aiText.trim() : '';
             html +=
-              '<div class="prompt-item">' +
-                '<div class="prompt-item-head">' +
-                  '<span>#' + p.index + '</span>' +
-                  '<span>' + escapeHtml(formatRelativeTime(p.createdAt)) + '</span>' +
+              '<div class="prompt-item" style="padding:10px 12px;border-radius:8px;">' +
+                '<div class="prompt-item-head" style="margin-bottom:5px;gap:8px;align-items:center;">' +
+                  '<span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">' +
+                    '<span style="font-weight:700;color:var(--foreground,#1e293b);">#' + p.index + '</span>' +
+                    quotaLeftHtml +
+                  '</span>' +
+                  '<span style="flex-shrink:0;font-size:11px;">' + escapeHtml(formatRelativeTime(p.createdAt)) + '</span>' +
                 '</div>' +
-                '<div class="prompt-item-text' + (pExpanded ? ' expanded' : '') + '" data-scroll-key="' + escapeHtml(pKey) + '">' + escapeHtml(p.text) + '</div>' +
-                (needsExpand
-                  ? '<button class="expand-link" data-action="toggle-clamp" data-expand-key="' + escapeHtml(pKey) + '">' +
-                      (pExpanded ? 'Show less' : 'Show more') +
-                    '</button>'
+                '<div class="prompt-item-text" style="font-size:12px;line-height:1.45;color:var(--foreground,#334155);opacity:0.88;-webkit-line-clamp:4;" title="' + escapeHtml(p.text) + '">' +
+                  '<span class="conv-msg-role" style="margin-right:4px;color:var(--foreground,#1e293b);opacity:0.95;">You:</span>' + escapeHtml(p.text) +
+                '</div>' +
+                (aiPreview
+                  ? '<div class="prompt-item-text" style="margin-top:4px;font-size:12px;line-height:1.45;color:var(--foreground,#334155);opacity:0.88;-webkit-line-clamp:3;" title="' + escapeHtml(aiPreview) + '">' +
+                      '<span class="conv-msg-role" style="margin-right:4px;color:var(--foreground,#1e293b);opacity:0.95;">AI:</span>' + escapeHtml(aiPreview) +
+                    '</div>'
                   : '') +
               '</div>';
           }
@@ -3249,9 +3400,6 @@
               '</button>' +
             '</div>' +
             '<div class="conv-actions">' +
-              '<button class="ghost-btn" data-action="toggle-details" data-id="' + escapeHtml(card.id) + '">' +
-                (isDetailsOpen ? 'Hide History' : 'History &amp; Commits') +
-              '</button>' +
               renderCardGearMenu(card, true) +
             '</div>' +
           '</div>'
@@ -3476,11 +3624,12 @@
 
         const detailsSlot = cardEl.querySelector('.card-details-slot');
         const details = state.expandedDetails.get(card.id);
-        const wantRev = details ? String(details._rev || 1) : '0';
+        const showInlineDetails = !cardEl.classList.contains('active-card');
+        const wantRev = (showInlineDetails && details) ? String(details._rev || 1) : '0';
         if (detailsSlot && detailsSlot.getAttribute('data-rev') !== wantRev) {
           detailsSlot.setAttribute('data-rev', wantRev);
-          detailsSlot.innerHTML = details ? renderDetailsDrawer(card) : '';
-          if (details && !details.loading) {
+          detailsSlot.innerHTML = (showInlineDetails && details) ? renderDetailsDrawer(card) : '';
+          if (showInlineDetails && details && !details.loading) {
             restoreScrollPositions(detailsSlot);
           }
         }
@@ -3870,6 +4019,13 @@
         const nextModelRespMsById = new Map();
         const nextUserInputMsById = new Map();
         for (const c of mainChats) {
+          const wasThinking = Boolean(state.prevThinkingById.get(c.id));
+          const nowThinking = Boolean(c.isThinking || c.waitState);
+          const prevRespMs = Number(state.prevModelRespMsById.get(c.id) || 0);
+          const nowRespMs = Number(c.lastModelResponseMs || 0);
+          if (state.expandedDetails.has(c.id) && ((wasThinking && !nowThinking) || (nowRespMs > prevRespMs && prevRespMs > 0))) {
+            setTimeout(() => { void refreshDetailsSilently(c.id); }, 650);
+          }
           nextThinkingById.set(c.id, Boolean(c.isThinking || c.waitState));
           nextModelRespMsById.set(c.id, Number(c.lastModelResponseMs) || 0);
           nextUserInputMsById.set(c.id, Number(c.lastUserInputMs) || 0);
@@ -3888,6 +4044,23 @@
           }
           syncCardDom(activeCardEl, pinnedCard, renderActiveCardHeader(pinnedCard, effectiveScope));
           activeWsIndicator.textContent = pinnedCard.workspaceName ? '· ' + pinnedCard.workspaceName : '';
+          if (!state.expandedDetails.has(pinnedCard.id) && !state.manuallyClosedDetails.has(pinnedCard.id)) {
+            void toggleDetails(pinnedCard.id);
+          }
+          const historyTabEl = document.getElementById('history-tab-container');
+          if (historyTabEl) {
+            const det = state.expandedDetails.get(pinnedCard.id);
+            const wantHRev = det ? (pinnedCard.id + ':' + String(det._rev || 1)) : '0';
+            if (historyTabEl.getAttribute('data-rev') !== wantHRev) {
+              historyTabEl.setAttribute('data-rev', wantHRev);
+              historyTabEl.innerHTML = det ? renderDetailsDrawer(pinnedCard) : '<div class="empty-box">Loading history...</div>';
+            }
+            if (state.mainTab === 'history' && det && !det.loading && Date.now() - state.lastDetailsRefreshMs > 5000) {
+              state.lastDetailsRefreshMs = Date.now();
+              void refreshDetailsSilently(pinnedCard.id);
+            }
+          }
+          applyMainTabLayout();
         } else {
           statusDotEl.className = 'dot dot-fresh';
           const emptyPinnedMsg = state.activeWorkspaceKey
@@ -4328,12 +4501,41 @@
         renderAll();
       }
 
+      function applyMainTabLayout() {
+        const tab = state.mainTab === 'history' ? 'history' : 'current';
+        const pinnedEl = document.getElementById('pinned-container');
+        const historyEl = document.getElementById('history-tab-container');
+        const otherEl = document.getElementById('section-other');
+        if (pinnedEl) pinnedEl.style.display = tab === 'current' ? '' : 'none';
+        if (historyEl) historyEl.style.display = tab === 'history' ? '' : 'none';
+        if (otherEl) otherEl.style.display = tab === 'current' ? '' : 'none';
+        for (const btn of document.querySelectorAll('#neko-main-tabs .neko-main-tab')) {
+          btn.classList.toggle('is-active', btn.getAttribute('data-tab') === tab);
+        }
+      }
+
+      async function refreshDetailsSilently(convId) {
+        if (!convId || !state.expandedDetails.has(convId)) return;
+        try {
+          const res = await apiFetch('/api/conversation-details?id=' + encodeURIComponent(convId));
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!state.expandedDetails.has(convId)) return;
+          state.detailsRevCounter += 1;
+          data._rev = state.detailsRevCounter;
+          state.expandedDetails.set(convId, data);
+          renderAll();
+        } catch {}
+      }
+
       async function toggleDetails(convId) {
         if (state.expandedDetails.has(convId)) {
           state.expandedDetails.delete(convId);
+          state.manuallyClosedDetails.add(convId);
           renderAll();
           return;
         }
+        state.manuallyClosedDetails.delete(convId);
         state.detailsRevCounter += 1;
         state.expandedDetails.set(convId, { loading: true, _rev: state.detailsRevCounter });
         renderAll();
@@ -5119,6 +5321,18 @@
       let pointerDownTarget = null;
       let pointerDownInCardSubzone = false;
 
+      document.addEventListener('change', (e) => {
+        const sortSel = e.target && e.target.closest ? e.target.closest('[data-action="change-prompt-sort"]') : null;
+        if (!sortSel) return;
+        const nextSort = sortSel.value || 'time-desc';
+        state.promptSort = nextSort;
+        try { localStorage.setItem('neko_prompt_sort', nextSort); } catch {}
+        for (const [, det] of state.expandedDetails) {
+          if (det && !det.loading) { state.detailsRevCounter += 1; det._rev = state.detailsRevCounter; }
+        }
+        renderAll();
+      });
+
       document.addEventListener('click', async (e) => {
         let clickTarget = e.target;
         if (pointerDownTarget && !pointerDownTarget.isConnected && typeof e.clientX === 'number') {
@@ -5435,6 +5649,37 @@
           handleStartNewChatFromHandoff(convId);
         } else if (action === 'handoff-copy' && convId) {
           handleCopyHandoffText(convId);
+        } else if (action === 'switch-main-tab') {
+          const tab = actionBtn.getAttribute('data-tab') === 'history' ? 'history' : 'current';
+          state.mainTab = tab;
+          try { localStorage.setItem('neko_main_tab', tab); } catch {}
+          applyMainTabLayout();
+          if (tab === 'history' && state.lastPinnedId) {
+            state.lastDetailsRefreshMs = Date.now();
+            void refreshDetailsSilently(state.lastPinnedId);
+          }
+        } else if (action === 'toggle-prompt-sort') {
+          const nextSort = state.promptSort === 'cost-desc' ? 'time-desc' : 'cost-desc';
+          state.promptSort = nextSort;
+          try { localStorage.setItem('neko_prompt_sort', nextSort); } catch {}
+          for (const [, det] of state.expandedDetails) {
+            if (det && !det.loading) { state.detailsRevCounter += 1; det._rev = state.detailsRevCounter; }
+          }
+          renderAll();
+        } else if (action === 'toggle-prompt-quota-5h') {
+          state.showPromptQuota5h = Boolean(actionBtn.checked);
+          try { localStorage.setItem('neko_show_prompt_quota_5h', state.showPromptQuota5h ? '1' : '0'); } catch {}
+          for (const [, det] of state.expandedDetails) {
+            if (det && !det.loading) { state.detailsRevCounter += 1; det._rev = state.detailsRevCounter; }
+          }
+          renderAll();
+        } else if (action === 'toggle-prompt-quota-week') {
+          state.showPromptQuotaWeek = Boolean(actionBtn.checked);
+          try { localStorage.setItem('neko_show_prompt_quota_week', state.showPromptQuotaWeek ? '1' : '0'); } catch {}
+          for (const [, det] of state.expandedDetails) {
+            if (det && !det.loading) { state.detailsRevCounter += 1; det._rev = state.detailsRevCounter; }
+          }
+          renderAll();
         } else if (action === 'toggle-clamp') {
           const el = actionBtn.previousElementSibling;
           if (el) {

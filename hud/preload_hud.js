@@ -1171,6 +1171,7 @@
         bubbleScale: 1,
         bubbleFontScale: 1,
         bubbleAutoHideSec: 8,
+        turnCostAutoHideSec: 10,
         bubbleStyle: 'bars',
         opacity: 1,
         soundEnabled: true,
@@ -2061,6 +2062,22 @@
       };
     }
 
+    function scheduleTurnBubbleAutoHide() {
+      clearTurnBubbleTimer();
+      const rawSec = Number(hud.prefs.turnCostAutoHideSec);
+      const turnSec = Number.isFinite(rawSec) ? (rawSec <= 0 ? 0 : Math.min(60, Math.round(rawSec))) : 10;
+      if (turnSec <= 0) return;
+      if (hud.bubbleStage !== 3) return;
+      hud.turnBubbleTimer = setTimeout(() => {
+        hud.turnBubbleTimer = null;
+        if (hud.bubbleStage === 3) {
+          hud.bubbleStage = 0;
+          hud.turnSummary = null;
+          renderThoughtBubbleContent(false);
+        }
+      }, turnSec * 1000);
+    }
+
     function showTurnCompletionBubble(summary) {
       if (hud.activeReview || hud.bubbleStage === 4) return;
       clearTurnBubbleTimer();
@@ -2070,39 +2087,32 @@
       hud.bubbleStage = 3;
       hud.currentDialogue = '';
       renderThoughtBubbleContent(false);
-      hud.turnBubbleTimer = setTimeout(() => {
-        hud.turnBubbleTimer = null;
-        if (hud.bubbleStage === 3) {
-          hud.bubbleStage = 0;
-          hud.turnSummary = null;
-          renderThoughtBubbleContent(false);
-        }
-      }, 10000);
+      scheduleTurnBubbleAutoHide();
     }
 
     function scheduleTurnCompletionSummary() {
       const base = hud.turnBaseline;
       hud.turnBaseline = null;
-      if (hud.prefs.turnCostBubble === false) return;
       if (!base) return;
       const targetConvId = base.convId || detectActiveConvId();
       if (hud.turnEndTimer) clearTimeout(hud.turnEndTimer);
       hud.turnEndTimer = setTimeout(async () => {
         hud.turnEndTimer = null;
         if (isThinkingNow()) return;
-        if (targetConvId && detectActiveConvId() !== targetConvId) return;
+        const stillOnSameConv = !targetConvId || detectActiveConvId() === targetConvId;
         try {
           const data = await ipcRenderer.invoke('neko-hud:get-state', targetConvId, 'turn-end');
           if (isThinkingNow()) return;
-          if (targetConvId && detectActiveConvId() !== targetConvId) return;
           if (data && data.ok) {
             if (!targetConvId) data.conv = null;
-            hud.state = data;
-            ensureStatsBar();
-            if (hud.modalOpen) renderObserverModal();
-            if (hud.dailyModalOpen) loadDailyTokensData(true);
-            if (hud.panelMode === 'card') renderTelemetryCard();
-            else if (hud.panelMode === 'daily') loadDailyHeatmapData(true);
+            if (stillOnSameConv) {
+              hud.state = data;
+              ensureStatsBar();
+              if (hud.modalOpen) renderObserverModal();
+              if (hud.dailyModalOpen) loadDailyTokensData(true);
+              if (hud.panelMode === 'card') renderTelemetryCard();
+              else if (hud.panelMode === 'daily') loadDailyHeatmapData(true);
+            }
           }
         } catch {}
 
@@ -2118,32 +2128,45 @@
         const after5Used = mFiveH
           ? (typeof mFiveH.usedPct === 'number'
               ? mFiveH.usedPct
-              : (typeof mFiveH.remainingPct === 'number' ? Math.round((100 - mFiveH.remainingPct) * 10) / 10 : null))
+              : (typeof mFiveH.remainingPct === 'number' ? Math.round((100 - mFiveH.remainingPct) * 100) / 100 : null))
           : null;
         const afterWeekUsed = mWeekly
           ? (typeof mWeekly.usedPct === 'number'
               ? mWeekly.usedPct
-              : (typeof mWeekly.remainingPct === 'number' ? Math.round((100 - mWeekly.remainingPct) * 10) / 10 : null))
+              : (typeof mWeekly.remainingPct === 'number' ? Math.round((100 - mWeekly.remainingPct) * 100) / 100 : null))
           : null;
 
         const delta5h = (base.quota5hUsed !== null && after5Used !== null)
-          ? Math.max(0, Math.round((after5Used - base.quota5hUsed) * 10) / 10)
+          ? Math.max(0, Math.round((after5Used - base.quota5hUsed) * 100) / 100)
           : null;
         const deltaWeek = (base.quotaWeekUsed !== null && afterWeekUsed !== null)
-          ? Math.max(0, Math.round((afterWeekUsed - base.quotaWeekUsed) * 10) / 10)
+          ? Math.max(0, Math.round((afterWeekUsed - base.quotaWeekUsed) * 100) / 100)
           : null;
         const afterTotTok = conv ? (Number(conv.totalTokens) || 0) : base.totalTokens;
         const deltaTokens = Math.max(0, afterTotTok - (base.totalTokens || 0));
 
-        showTurnCompletionBubble({
-          groupShort: matchedGrp ? String(matchedGrp.label || 'Gemini').replace(/\s*models?\s*/gi, '').trim() : 'Gemini',
-          delta5h,
-          deltaWeek,
-          rem5h: mFiveH && typeof mFiveH.remainingPct === 'number' ? mFiveH.remainingPct : null,
-          remWeek: mWeekly && typeof mWeekly.remainingPct === 'number' ? mWeekly.remainingPct : null,
-          deltaTokens,
-          ctxPct: conv && conv.contextPct !== null && conv.contextPct !== undefined ? conv.contextPct : null
-        });
+        if (targetConvId && (delta5h !== null || deltaWeek !== null || deltaTokens > 0)) {
+          ipcRenderer.invoke('neko-hud:record-turn-quota', {
+            convId: targetConvId,
+            delta5h,
+            deltaWeek,
+            deltaTokens,
+            model: matchedGrp ? String(matchedGrp.label || 'Gemini') : 'Gemini',
+            at: Date.now()
+          }).catch(() => {});
+        }
+
+        if (hud.prefs.turnCostBubble !== false) {
+          showTurnCompletionBubble({
+            groupShort: matchedGrp ? String(matchedGrp.label || 'Gemini').replace(/\s*models?\s*/gi, '').trim() : 'Gemini',
+            delta5h,
+            deltaWeek,
+            rem5h: mFiveH && typeof mFiveH.remainingPct === 'number' ? mFiveH.remainingPct : null,
+            remWeek: mWeekly && typeof mWeekly.remainingPct === 'number' ? mWeekly.remainingPct : null,
+            deltaTokens,
+            ctxPct: conv && conv.contextPct !== null && conv.contextPct !== undefined ? conv.contextPct : null
+          });
+        }
       }, 360);
     }
 
@@ -2338,12 +2361,15 @@
           const tokParts = [];
           if (ts.deltaTokens > 0) tokParts.push(`本轮 +${fmtTok(ts.deltaTokens)} tok`);
           if (ts.ctxPct !== null) tokParts.push(`上下文 ${ts.ctxPct}%`);
+          const rawTurnSec = Number(hud.prefs.turnCostAutoHideSec);
+          const turnSec = Number.isFinite(rawTurnSec) ? (rawTurnSec <= 0 ? 0 : Math.min(60, Math.round(rawTurnSec))) : 10;
+          const turnHint = turnSec <= 0 ? '手动点击关闭' : `${turnSec}秒后自动关闭 · 点击关闭`;
           return `
             <div class="gn-th-label">对话完成 · ${esc(ts.groupShort)}</div>
             <div class="gn-th-hero" style="color:${heroCol};">${esc(heroText)}</div>
             ${remParts.length ? `<div class="gn-th-sub">${esc(remParts.join(' · '))}</div>` : ''}
             ${tokParts.length ? `<div class="gn-th-sub">${esc(tokParts.join(' · '))}</div>` : ''}
-            <div class="gn-th-hint">10秒后自动关闭 · 点击关闭</div>
+            <div class="gn-th-hint">${esc(turnHint)}</div>
           `;
         }
         if (hud.bubbleStage === 4 && hud.activeReview) {
@@ -2932,7 +2958,9 @@
       const curBubbleFontScale = Math.max(0.75, Math.min(1.6, Number(hud.prefs.bubbleFontScale) || 1));
       const curBubbleFontPct = Math.round(curBubbleFontScale * 100);
       const rawAutoHide = Number(hud.prefs.bubbleAutoHideSec);
-      const curAutoHide = Number.isFinite(rawAutoHide) ? rawAutoHide : 8;
+      const curAutoHide = Number.isFinite(rawAutoHide) ? (rawAutoHide <= 0 ? 0 : Math.min(60, Math.round(rawAutoHide))) : 8;
+      const rawTurnAutoHide = Number(hud.prefs.turnCostAutoHideSec);
+      const curTurnAutoHide = Number.isFinite(rawTurnAutoHide) ? (rawTurnAutoHide <= 0 ? 0 : Math.min(60, Math.round(rawTurnAutoHide))) : 10;
       const curOpacity = Math.round((hud.prefs.opacity ?? 1) * 100);
       const curVol = Math.round((hud.prefs.volume ?? 0.78) * 100);
       const curSet = hud.prefs.soundSet || 'boing';
@@ -2995,15 +3023,20 @@
         </div>
 
         <div class="gn-set-row">
-          <div class="gn-set-label"><span>⏱️ 互动气泡自动收起</span><span class="gn-mono">${curAutoHide <= 0 ? '手动关闭' : `${curAutoHide} 秒`}</span></div>
-          <div class="gn-chip-row">
-            ${[
-              [0, '关闭'],
-              [5, '5秒'],
-              [8, '8秒'],
-              [15, '15秒'],
-              [30, '30秒']
-            ].map(([sec, lbl]) => `<button type="button" class="gn-chip ${curAutoHide === sec ? 'is-active' : ''}" data-gn-bubble-autohide="${sec}">${lbl}</button>`).join('')}
+          <div class="gn-set-label"><span>⏱️ 互动气泡自动收起</span><span class="gn-mono">${curAutoHide <= 0 ? '不自动关闭' : `${curAutoHide} 秒`}</span></div>
+          <div class="gn-input-row" style="align-items:center;">
+            <input type="number" class="gn-text-input" min="0" max="60" step="1" value="${curAutoHide}" data-gn-autohide-input="bubbleAutoHideSec" style="max-width:84px;" placeholder="0~60" />
+            <span style="font-size:11px;opacity:.75;">秒 (上限60)</span>
+            <button type="button" class="gn-chip ${curAutoHide <= 0 ? 'is-active' : ''}" data-gn-autohide-off="bubbleAutoHideSec">不自动关闭</button>
+          </div>
+        </div>
+
+        <div class="gn-set-row">
+          <div class="gn-set-label"><span>⏱️ 消耗气泡停留时长</span><span class="gn-mono">${curTurnAutoHide <= 0 ? '不自动关闭' : `${curTurnAutoHide} 秒`}</span></div>
+          <div class="gn-input-row" style="align-items:center;">
+            <input type="number" class="gn-text-input" min="0" max="60" step="1" value="${curTurnAutoHide}" data-gn-autohide-input="turnCostAutoHideSec" style="max-width:84px;" placeholder="0~60" />
+            <span style="font-size:11px;opacity:.75;">秒 (上限60)</span>
+            <button type="button" class="gn-chip ${curTurnAutoHide <= 0 ? 'is-active' : ''}" data-gn-autohide-off="turnCostAutoHideSec">不自动关闭</button>
           </div>
         </div>
 
@@ -3497,15 +3530,16 @@
           return;
         }
 
-        const autoHideEl = e.target && e.target.closest ? e.target.closest('[data-gn-bubble-autohide]') : null;
-        if (autoHideEl) {
+        const autoHideOffEl = e.target && e.target.closest ? e.target.closest('[data-gn-autohide-off]') : null;
+        if (autoHideOffEl) {
           e.stopPropagation();
-          const raw = Number(autoHideEl.getAttribute('data-gn-bubble-autohide'));
-          const nextSec = Number.isFinite(raw) ? (raw <= 0 ? 0 : Math.max(3, Math.min(60, Math.round(raw)))) : 8;
-          savePrefsPatch({ bubbleAutoHideSec: nextSec });
-          if (hud.bubbleStage === 1 || hud.bubbleStage === 2) {
-            if (nextSec <= 0) clearPokeBubbleTimer();
-            else schedulePokeBubbleAutoHide();
+          const key = autoHideOffEl.getAttribute('data-gn-autohide-off') === 'turnCostAutoHideSec' ? 'turnCostAutoHideSec' : 'bubbleAutoHideSec';
+          savePrefsPatch({ [key]: 0 });
+          if (key === 'bubbleAutoHideSec' && (hud.bubbleStage === 1 || hud.bubbleStage === 2)) {
+            clearPokeBubbleTimer();
+          } else if (key === 'turnCostAutoHideSec' && hud.bubbleStage === 3) {
+            clearTurnBubbleTimer();
+            renderThoughtBubbleContent(false);
           }
           renderSettingsPanel();
           return;
@@ -3642,6 +3676,23 @@
       });
 
       root.addEventListener('change', (e) => {
+        const autoHideInput = e.target && e.target.closest ? e.target.closest('[data-gn-autohide-input]') : null;
+        if (autoHideInput) {
+          const key = autoHideInput.getAttribute('data-gn-autohide-input') === 'turnCostAutoHideSec' ? 'turnCostAutoHideSec' : 'bubbleAutoHideSec';
+          const raw = Number(autoHideInput.value);
+          const nextSec = Number.isFinite(raw) ? (raw <= 0 ? 0 : Math.min(60, Math.round(raw))) : (key === 'turnCostAutoHideSec' ? 10 : 8);
+          savePrefsPatch({ [key]: nextSec });
+          if (key === 'bubbleAutoHideSec' && (hud.bubbleStage === 1 || hud.bubbleStage === 2)) {
+            if (nextSec <= 0) clearPokeBubbleTimer();
+            else schedulePokeBubbleAutoHide();
+          } else if (key === 'turnCostAutoHideSec' && hud.bubbleStage === 3) {
+            if (nextSec <= 0) clearTurnBubbleTimer();
+            else scheduleTurnBubbleAutoHide();
+            renderThoughtBubbleContent(false);
+          }
+          renderSettingsPanel();
+          return;
+        }
         const range = e.target && e.target.closest ? e.target.closest('[data-gn-range]') : null;
         if (!range) return;
         root.classList.remove('is-resizing');
