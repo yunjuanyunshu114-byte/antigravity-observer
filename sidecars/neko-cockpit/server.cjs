@@ -5925,7 +5925,13 @@ class AgyCockpitServer {
           );
         }
       } else {
-        const modelRpcRes = await callLanguageServerRpc('GetCascadeModelConfigData', {}, 4000);
+        let modelRpcRes = await callLanguageServerRpc('GetCascadeModelConfigData', {}, 6000);
+        let parsedCatalog = (!modelRpcRes || modelRpcRes.error) ? null : parseCascadeModelConfigs(modelRpcRes);
+        for (let attempt = 0; attempt < 2 && (!parsedCatalog || parsedCatalog.models.length === 0); attempt++) {
+          await new Promise((r) => setTimeout(r, 2500));
+          modelRpcRes = await callLanguageServerRpc('GetCascadeModelConfigData', {}, 6000);
+          parsedCatalog = (!modelRpcRes || modelRpcRes.error) ? null : parseCascadeModelConfigs(modelRpcRes);
+        }
         if (modelRpcRes && modelRpcRes.error) {
           addContract(
             'language_server_live_rpc',
@@ -5936,8 +5942,7 @@ class AgyCockpitServer {
             'Inspect LanguageServerService/GetCascadeModelConfigData request/response contract in server.cjs:getModelsCatalog().'
           );
         } else {
-          const parsedCatalog = parseCascadeModelConfigs(modelRpcRes);
-          if (parsedCatalog.models.length === 0) {
+          if (!parsedCatalog || parsedCatalog.models.length === 0) {
             addContract(
               'language_server_live_rpc',
               'Live Language Server RPC Probe',
