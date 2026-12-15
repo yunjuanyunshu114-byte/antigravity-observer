@@ -60,7 +60,7 @@ function isAntigravityRunning() {
     const out = execFileSync(
       'powershell.exe',
       ['-NoProfile', '-Command', "(Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue).Count"],
-      { encoding: 'utf8', timeout: 4000 }
+      { encoding: 'utf8', timeout: 4000, windowsHide: true }
     ).trim();
     return parseInt(out, 10) > 0;
   } catch {
@@ -71,7 +71,7 @@ function isAntigravityRunning() {
 function killAntigravityWindows() {
   if (process.platform !== 'win32') return;
   try {
-    execFileSync('taskkill.exe', ['/f', '/im', 'Antigravity.exe', '/t'], { stdio: 'ignore', timeout: 6000 });
+    execFileSync('taskkill.exe', ['/f', '/im', 'Antigravity.exe'], { stdio: 'ignore', timeout: 6000, windowsHide: true });
   } catch {}
 }
 
@@ -187,6 +187,14 @@ function installSidecarPlugin() {
     );
   }
 
+  try {
+    fs.writeFileSync(
+      path.join(PLUGIN_DEST_DIR, 'repo_meta.json'),
+      JSON.stringify({ repoRoot: REPO_ROOT, nodeBin, updatedAt: new Date().toISOString() }, null, 2) + '\n',
+      'utf8'
+    );
+  } catch {}
+
   restartRunningSidecarServer();
   return { nodeBin, pluginDir: PLUGIN_DEST_DIR, sidecarDir: SIDECAR_DEST_DIR };
 }
@@ -246,7 +254,7 @@ function buildPatchedAsar(resourcesDir, stripOnly = false) {
     for (const [relPath, buf] of modified.entries()) {
       const checkPath = path.join(buildDir, path.basename(relPath));
       fs.writeFileSync(checkPath, buf);
-      execFileSync(process.execPath, ['--check', checkPath], { stdio: 'pipe' });
+      execFileSync(process.execPath, ['--check', checkPath], { stdio: 'pipe', windowsHide: true });
     }
 
     fs.copyFileSync(candidatePath, stagedPath);
@@ -430,6 +438,11 @@ async function runDoctor(args, resourcesDir) {
 
 async function main() {
   const args = process.argv.slice(2);
+  const idxDelay = args.indexOf('--delay-ms');
+  if (idxDelay !== -1) {
+    const delayMs = Math.min(15000, Math.max(0, Number(args[idxDelay + 1]) || 0));
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+  }
   const idxDir = args.indexOf('--install-dir');
   const explicitDir = idxDir !== -1 ? args[idxDir + 1] : '';
   const resourcesDir = resolveAntigravityResourcesDir(explicitDir);
@@ -441,6 +454,17 @@ async function main() {
 
   if (args.includes('--doctor')) {
     await runDoctor(args, resourcesDir);
+    return;
+  }
+
+  if (args.includes('--strip-hud')) {
+    if (!resourcesDir) throw new Error('Antigravity resources directory not found');
+    const res = buildPatchedAsar(resourcesDir, true);
+    if (res.ok) {
+      const swap = trySwapStagedAsar(res.asarPath, res.stagedPath, args.includes('--kill'));
+      console.log('[gemini-neko-cockpit] Strip HUD ASAR swap:', swap);
+      if (swap.applied && args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir);
+    }
     return;
   }
 

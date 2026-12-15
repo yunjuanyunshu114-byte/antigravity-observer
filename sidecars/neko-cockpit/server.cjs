@@ -4,7 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 
 const BIND_HOST = '127.0.0.1';
@@ -7418,6 +7418,143 @@ class AgyCockpitServer {
     });
   }
 
+  resolveHudRepoMeta() {
+    const candidates = [
+      path.resolve(__dirname, '..', '..', 'repo_meta.json'),
+      path.join(os.homedir(), '.gemini', 'config', 'plugins', PLUGIN_ID, 'repo_meta.json')
+    ];
+    for (const fp of candidates) {
+      try {
+        if (!fs.existsSync(fp)) continue;
+        const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        if (parsed && parsed.repoRoot && fs.existsSync(path.join(parsed.repoRoot, 'setup.cjs'))) {
+          return {
+            repoRoot: parsed.repoRoot,
+            setupPath: path.join(parsed.repoRoot, 'setup.cjs'),
+            nodeBin: parsed.nodeBin || process.execPath || 'node'
+          };
+        }
+      } catch {}
+    }
+    const fallbackRoot = path.resolve(__dirname, '..', '..');
+    if (fs.existsSync(path.join(fallbackRoot, 'setup.cjs'))) {
+      return {
+        repoRoot: fallbackRoot,
+        setupPath: path.join(fallbackRoot, 'setup.cjs'),
+        nodeBin: process.execPath || 'node'
+      };
+    }
+    return { repoRoot: '', setupPath: '', nodeBin: process.execPath || 'node' };
+  }
+
+  resolveAntigravityResourcesDir() {
+    const candidates = [];
+    if (process.platform === 'win32') {
+      const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      candidates.push(
+        path.join(localApp, 'Programs', 'antigravity', 'resources'),
+        path.join(localApp, 'Programs', 'Antigravity', 'resources')
+      );
+    } else if (process.platform === 'darwin') {
+      candidates.push('/Applications/Antigravity.app/Contents/Resources');
+    } else {
+      candidates.push(
+        '/opt/Antigravity/resources',
+        '/usr/share/antigravity/resources',
+        path.join(os.homedir(), '.local', 'share', 'antigravity', 'resources')
+      );
+    }
+    for (const dir of candidates) {
+      if (fs.existsSync(path.join(dir, 'app.asar'))) return dir;
+    }
+    return '';
+  }
+
+  getHudPatchStatus() {
+    const resourcesDir = this.resolveAntigravityResourcesDir();
+    const asarPath = resourcesDir ? path.join(resourcesDir, 'app.asar') : '';
+    const repoMeta = this.resolveHudRepoMeta();
+    let asarExists = false;
+    let patched = true;
+    let mtimeMs = 0;
+
+    if (asarPath) {
+      try {
+        const st = fs.statSync(asarPath);
+        if (st.isFile()) {
+          asarExists = true;
+          mtimeMs = Number(st.mtimeMs) || 0;
+          if (!this._hudAsarPatchCache || this._hudAsarPatchCache.asarPath !== asarPath || this._hudAsarPatchCache.mtimeMs !== mtimeMs) {
+            const buf = fs.readFileSync(asarPath);
+            const hasHud = buf.includes('GEMINI_NEKO_HUD_BEGIN') && buf.includes('neko-hud');
+            this._hudAsarPatchCache = { asarPath, mtimeMs, patched: hasHud };
+          }
+          patched = this._hudAsarPatchCache.patched;
+        }
+      } catch {
+        patched = false;
+      }
+    }
+
+    return {
+      ok: true,
+      asarExists,
+      patched,
+      resourcesDir,
+      repoRoot: repoMeta.repoRoot,
+      setupExists: Boolean(repoMeta.setupPath && fs.existsSync(repoMeta.setupPath)),
+      recovering: Boolean(this._hudRecoveryStartedAt && (Date.now() - this._hudRecoveryStartedAt < 20000))
+    };
+  }
+
+  launchHudPatchRecovery(mode = 'silent') {
+    const repoMeta = this.resolveHudRepoMeta();
+    if (!repoMeta.setupPath || !fs.existsSync(repoMeta.setupPath)) {
+      return { ok: false, error: '未找到 setup.cjs 安装脚本，请手动运行安装目录中的“双击安装观察窗补丁.bat”。' };
+    }
+    this._hudRecoveryStartedAt = Date.now();
+    this._hudAsarPatchCache = null;
+    const nodeExe = repoMeta.nodeBin || process.execPath;
+    const args = [repoMeta.setupPath, '--kill', '--relaunch', '--delay-ms', '900'];
+
+    const launchTerminal = () => {
+      const batPath = path.join(repoMeta.repoRoot, '双击安装观察窗补丁.bat');
+      const startArgs = (process.platform === 'win32' && fs.existsSync(batPath))
+        ? ['/c', 'start', 'Gemini Neko Patch', '/D', repoMeta.repoRoot, batPath]
+        : ['/c', 'start', 'Gemini Neko Patch', '/D', repoMeta.repoRoot, nodeExe, ...args];
+      const child = spawn('cmd.exe', startArgs, {
+        cwd: repoMeta.repoRoot,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false
+      });
+      child.unref();
+      return { ok: true, recovering: true, mode: 'terminal', repoRoot: repoMeta.repoRoot };
+    };
+
+    try {
+      if (mode === 'terminal' && process.platform === 'win32') {
+        return launchTerminal();
+      }
+      const child = spawn(nodeExe, args, {
+        cwd: repoMeta.repoRoot,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.unref();
+      return { ok: true, recovering: true, mode: 'silent', repoRoot: repoMeta.repoRoot };
+    } catch (err) {
+      if (process.platform === 'win32' && mode !== 'terminal') {
+        try {
+          return launchTerminal();
+        } catch {}
+      }
+      this._hudRecoveryStartedAt = 0;
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   async handleRequest(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -7503,6 +7640,19 @@ class AgyCockpitServer {
       if (body?.updated && body?.serverRestarting) {
         this.restartProcess();
       }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/hud-patch-status') {
+      sendJson(res, 200, this.getHudPatchStatus());
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud-patch-recover') {
+      const body = await this.readJsonBody(req);
+      const mode = body && body.mode === 'terminal' ? 'terminal' : 'silent';
+      const out = this.launchHudPatchRecovery(mode);
+      sendJson(res, out.ok ? 200 : 400, out);
       return;
     }
 

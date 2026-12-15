@@ -1429,6 +1429,70 @@
       background: rgba(128, 128, 128, 0.08);
       border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
     }
+    .hud-patch-banner {
+      display: none;
+      margin: 4px 0 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.10);
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--foreground, #ededed);
+    }
+    .hud-patch-banner-title {
+      font-weight: 600;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .hud-patch-banner-desc {
+      color: var(--muted-foreground, #9ca3af);
+      font-size: 11.5px;
+      margin-bottom: 8px;
+    }
+    .hud-patch-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .hud-patch-recover-btn {
+      border: none;
+      border-radius: 7px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      background: #f59e0b;
+      color: #111827;
+      transition: opacity 0.15s ease;
+    }
+    .hud-patch-recover-btn:hover {
+      opacity: 0.9;
+    }
+    .hud-patch-recover-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    .hud-patch-recover-alt-btn {
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      background: rgba(128, 128, 128, 0.14);
+      color: var(--foreground, #ededed);
+      transition: background 0.15s ease;
+    }
+    .hud-patch-recover-alt-btn:hover {
+      background: rgba(128, 128, 128, 0.24);
+    }
+    .hud-patch-recover-alt-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
     .neko-main-tab {
       flex: 1;
       border: none;
@@ -1892,6 +1956,16 @@
       <div class="neko-main-tabs" id="neko-main-tabs">
         <button type="button" class="neko-main-tab is-active" data-action="switch-main-tab" data-tab="current">当前对话</button>
         <button type="button" class="neko-main-tab" data-action="switch-main-tab" data-tab="history">历史记录</button>
+      </div>
+
+      <div class="hud-patch-banner" id="hud-patch-banner" style="display:none;">
+        <div class="hud-patch-banner-title">⚠️ 检测到 Antigravity 已更新，猫娘挂件补丁需要重新注入</div>
+        <div class="hud-patch-banner-desc" id="hud-patch-banner-desc">当前观察窗侧栏可正常使用，但主窗口右下角猫娘与统计栏已被官方更新覆盖。点击下方按钮将自动重装补丁并重启 Antigravity。</div>
+        <div class="hud-patch-banner-actions">
+          <button type="button" class="hud-patch-recover-btn" id="hud-patch-recover-btn" data-action="recover-hud-patch">🔧 一键修复并重启</button>
+          <button type="button" class="hud-patch-recover-alt-btn" id="hud-patch-recover-alt-btn" data-action="recover-hud-patch-terminal" title="若静默修复被安全软件拦截，可用可见终端窗口执行">🖥️ 终端修复（防拦截）</button>
+        </div>
+        <div id="hud-patch-recover-status" style="margin-top:6px; font-size:11.5px; color:var(--muted-foreground, #9ca3af);"></div>
       </div>
 
       <div id="pinned-container"></div>
@@ -5464,6 +5538,14 @@
           openContextBreakdownModal(convId);
           return;
         }
+        if (action === 'recover-hud-patch') {
+          void triggerHudPatchRecovery('silent');
+          return;
+        }
+        if (action === 'recover-hud-patch-terminal') {
+          void triggerHudPatchRecovery('terminal');
+          return;
+        }
         if (action === 'confirm-archive-project') {
           const projId = actionBtn.getAttribute('data-project-id');
           const projName = actionBtn.getAttribute('data-project-name') || '';
@@ -6204,7 +6286,98 @@
           claimActiveConversation(state.lastPinnedId || state.hostConvId);
         }
         void ensureModelsLoaded(state.hostConvId, false);
+        void checkHudPatchStatus();
       })();
+
+      async function checkHudPatchStatus() {
+        const banner = document.getElementById('hud-patch-banner');
+        const btn = document.getElementById('hud-patch-recover-btn');
+        const statusEl = document.getElementById('hud-patch-recover-status');
+        if (!banner) return;
+        try {
+          const res = await apiFetch('/api/hud-patch-status');
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data && data.asarExists && data.patched === false) {
+            banner.style.display = 'block';
+            if (btn) {
+              btn.disabled = Boolean(data.recovering);
+              btn.textContent = data.recovering ? '⏳ 正在修复并重启...' : '🔧 一键修复并重启';
+            }
+            if (statusEl && !data.setupExists) {
+              statusEl.textContent = '未找到 setup.cjs，请手动双击安装脚本';
+            }
+          } else {
+            banner.style.display = 'none';
+          }
+        } catch {}
+      }
+
+      async function triggerHudPatchRecovery(mode = 'silent') {
+        const btn = document.getElementById('hud-patch-recover-btn');
+        const altBtn = document.getElementById('hud-patch-recover-alt-btn');
+        const statusEl = document.getElementById('hud-patch-recover-status');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = mode === 'terminal' ? '🔧 一键修复并重启' : '⏳ 正在修复并重启...';
+        }
+        if (altBtn) {
+          altBtn.disabled = true;
+          if (mode === 'terminal') altBtn.textContent = '⏳ 已打开终端...';
+        }
+        if (statusEl) {
+          statusEl.textContent = mode === 'terminal'
+            ? '正在打开命令行窗口执行修复脚本...'
+            : '正在静默写入 app.asar 并准备重启客户端...';
+        }
+        try {
+          const res = await apiFetch('/api/hud-patch-recover', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = '🔧 一键修复并重启';
+            }
+            if (altBtn) {
+              altBtn.disabled = false;
+              altBtn.textContent = '🖥️ 终端修复（防拦截）';
+            }
+            if (statusEl) statusEl.textContent = data.error || '修复启动失败';
+            return;
+          }
+          setTimeout(() => {
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = '🔧 一键修复并重启';
+            }
+            if (altBtn) {
+              altBtn.disabled = false;
+              altBtn.textContent = '🖥️ 终端修复（防拦截）';
+            }
+            if (statusEl && mode === 'silent') {
+              statusEl.textContent = '若静默修复被安全软件拦截，请点击右侧「🖥️ 终端修复（防拦截）」。';
+            }
+          }, 8000);
+        } catch (err) {
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = '🔧 一键修复并重启';
+          }
+          if (altBtn) {
+            altBtn.disabled = false;
+            altBtn.textContent = '🖥️ 终端修复（防拦截）';
+          }
+          if (statusEl) statusEl.textContent = '请求失败，请重试或点击「终端修复（防拦截）」';
+        }
+      }
+
+      setInterval(() => {
+        void checkHudPatchStatus();
+      }, 30000);
 
       setInterval(() => {
         syncIframeVisibility();
