@@ -32,6 +32,8 @@ function resolveNodeExecutable() {
 
 function resolveAntigravityResourcesDir(explicitDir) {
   if (explicitDir && fs.existsSync(path.join(explicitDir, 'app.asar'))) return explicitDir;
+  const envDir = process.env.ANTIGRAVITY_RESOURCES_DIR;
+  if (envDir && fs.existsSync(path.join(envDir, 'app.asar'))) return envDir;
   const candidates = [];
   if (process.platform === 'win32') {
     const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -110,34 +112,57 @@ function restartRunningSidecarServer() {
   }
 }
 
+function copyFileIfDistinct(src, dest) {
+  if (!fs.existsSync(src)) return;
+  if (path.resolve(src) === path.resolve(dest)) return;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(src, dest);
+}
+
+function readGitHeadCommit(repoDir) {
+  try {
+    if (!fs.existsSync(path.join(repoDir, '.git'))) return '';
+    const out = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+    return /^[0-9a-f]{40}$/i.test(out) ? out.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
 function installSidecarPlugin() {
   const nodeBin = resolveNodeExecutable();
   fs.mkdirSync(SIDECAR_DEST_DIR, { recursive: true });
   fs.mkdirSync(ASSETS_DEST_DIR, { recursive: true });
   fs.mkdirSync(SKILL_DEST_DIR, { recursive: true });
 
-  fs.copyFileSync(path.join(REPO_ROOT, 'plugin.json'), path.join(PLUGIN_DEST_DIR, 'plugin.json'));
-  if (fs.existsSync(path.join(REPO_ROOT, 'README.md'))) {
-    fs.copyFileSync(path.join(REPO_ROOT, 'README.md'), path.join(PLUGIN_DEST_DIR, 'README.md'));
-  }
+  copyFileIfDistinct(path.join(REPO_ROOT, 'plugin.json'), path.join(PLUGIN_DEST_DIR, 'plugin.json'));
+  copyFileIfDistinct(path.join(REPO_ROOT, 'README.md'), path.join(PLUGIN_DEST_DIR, 'README.md'));
+  copyFileIfDistinct(path.join(REPO_ROOT, 'setup.cjs'), path.join(PLUGIN_DEST_DIR, 'setup.cjs'));
+  copyFileIfDistinct(path.join(REPO_ROOT, 'src', 'asar_patcher.js'), path.join(PLUGIN_DEST_DIR, 'src', 'asar_patcher.js'));
+  copyFileIfDistinct(path.join(REPO_ROOT, 'hud', 'main_bridge.js'), path.join(PLUGIN_DEST_DIR, 'hud', 'main_bridge.js'));
+  copyFileIfDistinct(path.join(REPO_ROOT, 'hud', 'preload_hud.js'), path.join(PLUGIN_DEST_DIR, 'hud', 'preload_hud.js'));
 
   for (const f of ['logo.png']) {
-    const src = path.join(REPO_ROOT, 'assets', f);
-    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(ASSETS_DEST_DIR, f));
+    copyFileIfDistinct(path.join(REPO_ROOT, 'assets', f), path.join(ASSETS_DEST_DIR, f));
   }
   const framesSrcDir = path.join(REPO_ROOT, 'assets', 'frames');
   const framesDestDir = path.join(ASSETS_DEST_DIR, 'frames');
-  if (fs.existsSync(framesSrcDir)) {
+  if (fs.existsSync(framesSrcDir) && path.resolve(framesSrcDir) !== path.resolve(framesDestDir)) {
     fs.mkdirSync(framesDestDir, { recursive: true });
     for (const f of fs.readdirSync(framesSrcDir)) {
       if (/\.(webp|png)$/i.test(f)) {
-        fs.copyFileSync(path.join(framesSrcDir, f), path.join(framesDestDir, f));
+        copyFileIfDistinct(path.join(framesSrcDir, f), path.join(framesDestDir, f));
       }
     }
   }
   const skinsSrcDir = path.join(REPO_ROOT, 'assets', 'skins');
   const skinsDestDir = path.join(ASSETS_DEST_DIR, 'skins');
-  if (fs.existsSync(skinsSrcDir)) {
+  if (fs.existsSync(skinsSrcDir) && path.resolve(skinsSrcDir) !== path.resolve(skinsDestDir)) {
     fs.mkdirSync(skinsDestDir, { recursive: true });
     for (const skinName of fs.readdirSync(skinsSrcDir)) {
       const srcSub = path.join(skinsSrcDir, skinName);
@@ -146,18 +171,18 @@ function installSidecarPlugin() {
       fs.mkdirSync(destSub, { recursive: true });
       for (const f of fs.readdirSync(srcSub)) {
         if (/\.(webp|png)$/i.test(f)) {
-          fs.copyFileSync(path.join(srcSub, f), path.join(destSub, f));
+          copyFileIfDistinct(path.join(srcSub, f), path.join(destSub, f));
         }
       }
     }
   }
   const soundsSrcDir = path.join(REPO_ROOT, 'assets', 'sounds');
   const soundsDestDir = path.join(ASSETS_DEST_DIR, 'sounds');
-  if (fs.existsSync(soundsSrcDir)) {
+  if (fs.existsSync(soundsSrcDir) && path.resolve(soundsSrcDir) !== path.resolve(soundsDestDir)) {
     fs.mkdirSync(soundsDestDir, { recursive: true });
     for (const f of fs.readdirSync(soundsSrcDir)) {
       if (/\.(wav|mp3|ogg)$/i.test(f)) {
-        fs.copyFileSync(path.join(soundsSrcDir, f), path.join(soundsDestDir, f));
+        copyFileIfDistinct(path.join(soundsSrcDir, f), path.join(soundsDestDir, f));
       }
     }
   }
@@ -165,7 +190,7 @@ function installSidecarPlugin() {
     try { fs.rmSync(path.join(ASSETS_DEST_DIR, oldFile), { force: true }); } catch {}
   }
 
-  fs.copyFileSync(
+  copyFileIfDistinct(
     path.join(REPO_ROOT, 'skills', PLUGIN_ID, 'SKILL.md'),
     path.join(SKILL_DEST_DIR, 'SKILL.md')
   );
@@ -181,11 +206,35 @@ function installSidecarPlugin() {
   );
 
   for (const filename of ['server.cjs', 'ui.html']) {
-    fs.copyFileSync(
+    copyFileIfDistinct(
       path.join(REPO_ROOT, 'sidecars', 'neko-cockpit', filename),
       path.join(SIDECAR_DEST_DIR, filename)
     );
   }
+
+  try {
+    const metaPath = path.join(PLUGIN_DEST_DIR, 'install_meta.json');
+    let prevMeta = {};
+    if (fs.existsSync(metaPath)) {
+      try { prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {}; } catch {}
+    }
+    const isFromPluginDest = path.resolve(REPO_ROOT) === path.resolve(PLUGIN_DEST_DIR);
+    const installedCommit = isFromPluginDest
+      ? (prevMeta.installedCommit || '')
+      : (readGitHeadCommit(REPO_ROOT) || prevMeta.installedCommit || '');
+    const repoRoot = isFromPluginDest
+      ? (prevMeta.repoRoot || '')
+      : REPO_ROOT;
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({
+        installedCommit,
+        repoRoot,
+        updatedAt: new Date().toISOString()
+      }, null, 2) + '\n',
+      'utf8'
+    );
+  } catch {}
 
   restartRunningSidecarServer();
   return { nodeBin, pluginDir: PLUGIN_DEST_DIR, sidecarDir: SIDECAR_DEST_DIR };
