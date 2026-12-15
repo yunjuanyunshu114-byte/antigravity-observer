@@ -4,7 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 
 const BIND_HOST = '127.0.0.1';
@@ -116,6 +116,85 @@ const FALLBACK_PRELOAD_JS = `(function() {
     }
   };
 })();`;
+
+const HUD_MARKER_BUF = Buffer.from('// ===== GEMINI_NEKO_HUD_BEGIN =====', 'utf8');
+
+function resolveAntigravityResourcesDir() {
+  const envDir = process.env.ANTIGRAVITY_RESOURCES_DIR;
+  if (envDir && isFile(path.join(envDir, 'app.asar'))) return envDir;
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    candidates.push(
+      path.join(localApp, 'Programs', 'antigravity', 'resources'),
+      path.join(localApp, 'Programs', 'Antigravity', 'resources')
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Antigravity.app/Contents/Resources');
+  } else {
+    candidates.push(
+      '/opt/Antigravity/resources',
+      '/usr/share/antigravity/resources',
+      path.join(os.homedir(), '.local', 'share', 'antigravity', 'resources')
+    );
+  }
+  for (const dir of candidates) {
+    if (isFile(path.join(dir, 'app.asar'))) return dir;
+  }
+  return '';
+}
+
+function readAsarHudPatchStatus(resourcesDir) {
+  const out = {
+    resourcesDir: resourcesDir || '',
+    asarExists: false,
+    hudMainPatched: false,
+    hudPreloadPatched: false,
+    patched: false
+  };
+  if (!resourcesDir) return out;
+  const asarPath = path.join(resourcesDir, 'app.asar');
+  if (!isFile(asarPath)) return out;
+  out.asarExists = true;
+  let fd = null;
+  try {
+    fd = fs.openSync(asarPath, 'r');
+    const prefix = Buffer.alloc(16);
+    if (fs.readSync(fd, prefix, 0, 16, 0) < 16 || prefix.readUInt32LE(0) !== 4) return out;
+    const headerSize = prefix.readUInt32LE(4);
+    const jsonSize = prefix.readUInt32LE(12);
+    if (headerSize < 8 || jsonSize <= 0 || jsonSize > headerSize - 8 || jsonSize > 16 * 1024 * 1024) return out;
+    const jsonBuf = Buffer.alloc(jsonSize);
+    if (fs.readSync(fd, jsonBuf, 0, jsonSize, 16) < jsonSize) return out;
+    const header = JSON.parse(jsonBuf.toString('utf8'));
+    const payloadStart = 8 + headerSize;
+    const getEntry = (parts) => {
+      let node = header;
+      for (const p of parts) {
+        if (!node || !node.files || !node.files[p]) return null;
+        node = node.files[p];
+      }
+      return node;
+    };
+    const hasMarker = (entry) => {
+      if (!entry || entry.unpacked || !Number.isSafeInteger(entry.size) || entry.size <= 0) return false;
+      const offset = Number(entry.offset);
+      if (!Number.isSafeInteger(offset) || offset < 0) return false;
+      const buf = Buffer.alloc(entry.size);
+      const read = fs.readSync(fd, buf, 0, entry.size, payloadStart + offset);
+      return read === entry.size && buf.includes(HUD_MARKER_BUF);
+    };
+    out.hudMainPatched = hasMarker(getEntry(['dist', 'main.js']));
+    out.hudPreloadPatched = hasMarker(getEntry(['dist', 'preload.js']));
+    out.patched = Boolean(out.hudMainPatched && out.hudPreloadPatched);
+  } catch {
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+  return out;
+}
 
 function isDirectory(p) {
   try {
@@ -3239,6 +3318,9 @@ class AgyCockpitServer {
     this.lastPluginUpdateSig = '';
     this.cachedInstallMeta = null;
     this.restartingForUpdate = false;
+    this.hudPatchState = null;
+    this.lastHudPatchCheckMs = 0;
+    this.hudRepatchInProgress = false;
 
     this.indexCachePath = path.join(this.dataDir, 'index_cache.json');
     this.metadataCachePath = path.join(this.dataDir, 'metadata_cache.json');
@@ -5365,9 +5447,81 @@ class AgyCockpitServer {
       if (!this.diagnosticsState) {
         void this.runDiagnostics({ refresh: false });
       } else if (this.lastKnownBinarySig && sig !== this.lastKnownBinarySig) {
+        this.checkHudPatchStatus(true);
         void this.runDiagnostics({ refresh: true, agyUpdated: true });
       }
     } catch {}
+  }
+
+  checkHudPatchStatus(force = false) {
+    const now = Date.now();
+    if (!force && this.hudPatchState && now - this.lastHudPatchCheckMs < 45000) {
+      return this.hudPatchState;
+    }
+    this.lastHudPatchCheckMs = now;
+    const resourcesDir = resolveAntigravityResourcesDir();
+    this.hudPatchState = readAsarHudPatchStatus(resourcesDir);
+    return this.hudPatchState;
+  }
+
+  resolveSelfHealSetupPath() {
+    const meta = this.readPluginInstallMeta(false);
+    const candidates = [
+      meta && meta.pluginDir ? path.join(meta.pluginDir, 'setup.cjs') : '',
+      meta && meta.repoRoot ? path.join(meta.repoRoot, 'setup.cjs') : ''
+    ];
+    for (const cand of candidates) {
+      if (cand && isFile(cand)) return cand;
+    }
+    return '';
+  }
+
+  getHudPatchPayload() {
+    const st = this.checkHudPatchStatus(false);
+    const setupPath = this.resolveSelfHealSetupPath();
+    return {
+      supported: Boolean(st && st.asarExists),
+      patched: Boolean(st && st.patched),
+      hudMainPatched: Boolean(st && st.hudMainPatched),
+      hudPreloadPatched: Boolean(st && st.hudPreloadPatched),
+      canSelfHeal: Boolean(setupPath),
+      repatching: Boolean(this.hudRepatchInProgress),
+      resourcesDir: (st && st.resourcesDir) || ''
+    };
+  }
+
+  triggerHudRepatch() {
+    const st = this.checkHudPatchStatus(true);
+    if (!st.asarExists) {
+      return { status: 404, body: { ok: false, error: 'Antigravity app.asar not found' } };
+    }
+    if (st.patched) {
+      return { status: 200, body: { ok: true, alreadyPatched: true, hudPatch: this.getHudPatchPayload() } };
+    }
+    const setupPath = this.resolveSelfHealSetupPath();
+    if (!setupPath) {
+      return {
+        status: 404,
+        body: { ok: false, error: 'setup.cjs not found; please run 双击安装观察窗补丁.bat manually' }
+      };
+    }
+    if (this.hudRepatchInProgress) {
+      return { status: 200, body: { ok: true, started: true, hudPatch: this.getHudPatchPayload() } };
+    }
+    this.hudRepatchInProgress = true;
+    try {
+      const child = spawn(process.execPath, [setupPath, '--kill', '--relaunch'], {
+        cwd: path.dirname(setupPath),
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.unref();
+      return { status: 200, body: { ok: true, started: true, hudPatch: this.getHudPatchPayload() } };
+    } catch (err) {
+      this.hudRepatchInProgress = false;
+      return { status: 500, body: { ok: false, error: (err && err.message) || 'Failed to launch setup.cjs' } };
+    }
   }
 
   readPluginInstallMeta(force = false) {
@@ -6990,6 +7144,7 @@ class AgyCockpitServer {
       quota: this.cachedQuota,
       diagnostics: this.getDiagnosticsStatusPayload(query),
       pluginUpdate: this.getPluginUpdatePayload(),
+      hudPatch: this.getHudPatchPayload(),
       workspaces,
       archivedProjects,
       archivedConversations,
@@ -7503,6 +7658,12 @@ class AgyCockpitServer {
       if (body?.updated && body?.serverRestarting) {
         this.restartProcess();
       }
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/repatch-hud') {
+      const { status, body } = this.triggerHudRepatch();
+      sendJson(res, status, body);
       return;
     }
 
