@@ -4958,6 +4958,9 @@ class AgyCockpitServer {
       this.lastQuotaSignature = signature;
       this.stateVersion += 1;
     }
+    if (quota && quota.source === 'quota_summary') {
+      this.recordQuotaHistorySnapshot(quota);
+    }
   }
 
   getQuotaStoragePaths() {
@@ -4966,8 +4969,782 @@ class AgyCockpitServer {
     const root = fs.existsSync(pluginRoot) ? pluginRoot : fallbackRoot;
     return {
       baselinesPath: path.join(root, 'turn_baselines.json'),
-      logPath: path.join(root, 'prompt_quota_log.json')
+      logPath: path.join(root, 'prompt_quota_log.json'),
+      historyPath: path.join(root, 'quota_history.json'),
+      resetGeminiCachePath: path.join(root, 'resetgemini_cache.json')
     };
+  }
+
+  decodeXmlEntities(str) {
+    return String(str || '')
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+      .trim();
+  }
+
+  parseResetGeminiRss(xmlText) {
+    const items = [];
+    const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+    let m;
+    while ((m = itemRe.exec(String(xmlText || ''))) !== null) {
+      const block = m[1];
+      const getTag = (tag) => {
+        const tm = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(block);
+        return tm ? this.decodeXmlEntities(tm[1]) : '';
+      };
+      const category = getTag('category').toLowerCase();
+      if (category !== 'reset') continue;
+      const pubDateStr = getTag('pubDate');
+      const ts = Date.parse(pubDateStr);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      const title = getTag('title');
+      const link = getTag('link');
+      const desc = getTag('description');
+      const firstLine = desc.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || title;
+      items.push({
+        ts,
+        title: title || 'Gemini Quota Reset',
+        link: link || 'https://resetgemini.com/',
+        summary: firstLine.slice(0, 140),
+        source: 'resetgemini'
+      });
+    }
+    items.sort((a, b) => a.ts - b.ts);
+    return items;
+  }
+
+  async fetchResetGeminiResets(forceRefresh = false) {
+    const { resetGeminiCachePath } = this.getQuotaStoragePaths();
+
+    if (!this._resetGeminiCache) {
+      try {
+        if (fs.existsSync(resetGeminiCachePath)) {
+          const parsed = JSON.parse(fs.readFileSync(resetGeminiCachePath, 'utf8'));
+          if (parsed && Array.isArray(parsed.events)) {
+            this._resetGeminiCache = parsed;
+          }
+        }
+      } catch {}
+    }
+
+    // Only fetch over network when explicitly triggered (plugin boot/restart or suspected quota reset)
+    if (!forceRefresh && this._resetGeminiCache && Array.isArray(this._resetGeminiCache.events)) {
+      return this._resetGeminiCache.events;
+    }
+
+    if (this._resetGeminiPromise) return this._resetGeminiPromise;
+    this._resetGeminiPromise = (async () => {
+      try {
+        const res = await fetch('https://resetgemini.com/rss.xml', {
+          headers: { 'User-Agent': 'gemini-neko-cockpit' },
+          signal: AbortSignal.timeout(8000)
+        });
+        if (res.ok) {
+          const xml = await res.text();
+          const events = this.parseResetGeminiRss(xml);
+          if (events.length > 0) {
+            this._resetGeminiCache = { fetchedAtMs: Date.now(), events };
+            try {
+              fs.mkdirSync(path.dirname(resetGeminiCachePath), { recursive: true });
+              fs.writeFileSync(resetGeminiCachePath, JSON.stringify(this._resetGeminiCache), 'utf8');
+            } catch {}
+            return events;
+          }
+        }
+      } catch {} finally {
+        this._resetGeminiPromise = null;
+      }
+      return (this._resetGeminiCache && this._resetGeminiCache.events) || [];
+    })();
+    return this._resetGeminiPromise;
+  }
+
+  normalizePoolKey(labelOrKey) {
+    const s = String(labelOrKey || '').toLowerCase();
+    if (/claude|gpt|anthropic|openai/.test(s)) return 'claude';
+    return 'gemini';
+  }
+
+  ensureQuotaHistoryLoaded() {
+    if (this._quotaHistory) return this._quotaHistory;
+    const { historyPath } = this.getQuotaStoragePaths();
+    let store = { version: 1, seededFromUsageMonitor: false, pools: {} };
+    try {
+      if (fs.existsSync(historyPath)) {
+        const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && parsed.pools && typeof parsed.pools === 'object') {
+          store = parsed;
+        }
+      }
+    } catch {}
+
+    if (!store.seededFromUsageMonitor) {
+      const umPath = path.join(
+        os.homedir(),
+        '.gemini',
+        'antigravity',
+        'sidecar_data',
+        'usage-monitor',
+        'panel',
+        'data',
+        'account_quota_history.json'
+      );
+      try {
+        if (fs.existsSync(umPath)) {
+          const um = JSON.parse(fs.readFileSync(umPath, 'utf8'));
+          const accounts = um && um.accounts && typeof um.accounts === 'object' ? Object.values(um.accounts) : [];
+          let bestAcc = null;
+          let bestScore = -1;
+          for (const acc of accounts) {
+            if (!acc || !acc.pools) continue;
+            let latestTs = Number(acc.updatedAtMs) || 0;
+            let totalPts = 0;
+            for (const p of Object.values(acc.pools)) {
+              const pts = Array.isArray(p && p.points) ? p.points : [];
+              totalPts += pts.length;
+              if (pts.length > 0) latestTs = Math.max(latestTs, Number(pts[pts.length - 1][0]) || 0);
+            }
+            const score = latestTs + totalPts * 1000;
+            if (score > bestScore) {
+              bestScore = score;
+              bestAcc = acc;
+            }
+          }
+          if (bestAcc && bestAcc.pools) {
+            for (const [pName, pObj] of Object.entries(bestAcc.pools)) {
+              const pKey = this.normalizePoolKey(pName);
+              const pts = Array.isArray(pObj && pObj.points) ? pObj.points : [];
+              if (pts.length === 0) continue;
+              if (!store.pools[pKey]) {
+                store.pools[pKey] = {
+                  label: pKey === 'claude' ? 'Claude & GPT' : 'Gemini Models',
+                  points: []
+                };
+              }
+              const existing = store.pools[pKey].points;
+              const seenTs = new Set(existing.map((x) => Number(x[0]) || 0));
+              for (const pt of pts) {
+                if (!Array.isArray(pt) || pt.length < 3) continue;
+                const ts = Math.round(Number(pt[0]) || 0);
+                if (!ts || seenTs.has(ts)) continue;
+                const rem5 = typeof pt[1] === 'number' && Number.isFinite(pt[1]) ? Math.round(pt[1] * 10) / 10 : null;
+                const remW = typeof pt[2] === 'number' && Number.isFinite(pt[2]) ? Math.round(pt[2] * 10) / 10 : null;
+                existing.push([ts, rem5, remW, 0, 0]);
+                seenTs.add(ts);
+              }
+              existing.sort((a, b) => a[0] - b[0]);
+            }
+          }
+          store.seededFromUsageMonitor = true;
+          this._quotaHistory = store;
+          this.saveQuotaHistory();
+          return store;
+        }
+      } catch {}
+    }
+
+    this._quotaHistory = store;
+    return store;
+  }
+
+  saveQuotaHistory() {
+    if (!this._quotaHistory) return;
+    try {
+      const { historyPath } = this.getQuotaStoragePaths();
+      fs.mkdirSync(path.dirname(historyPath), { recursive: true });
+      const tmp = historyPath + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(this._quotaHistory), 'utf8');
+      fs.renameSync(tmp, historyPath);
+    } catch {}
+  }
+
+  recordQuotaHistorySnapshot(quota) {
+    if (!quota || !Array.isArray(quota.groups) || quota.groups.length === 0) return;
+    const store = this.ensureQuotaHistoryLoaded();
+    const now = Date.now();
+    const cutoff = now - 180 * 24 * 3600 * 1000;
+    let changed = false;
+
+    for (const grp of quota.groups) {
+      if (!grp || !Array.isArray(grp.buckets)) continue;
+      const pKey = this.normalizePoolKey(grp.key || grp.label);
+      const b5 = grp.buckets.find((b) => b && b.windowKind === '5h');
+      const bW = grp.buckets.find((b) => b && b.windowKind === 'weekly');
+      const rem5 = b5 && typeof b5.remainingPct === 'number' ? Math.round(b5.remainingPct * 10) / 10 : null;
+      const remW = bW && typeof bW.remainingPct === 'number' ? Math.round(bW.remainingPct * 10) / 10 : null;
+      const rst5 = b5 && typeof b5.resetMs === 'number' ? b5.resetMs : 0;
+      const rstW = bW && typeof bW.resetMs === 'number' ? bW.resetMs : 0;
+      // Skip single-bucket snapshots (e.g. accidental free-tier fallback with only weekly quota)
+      if (rem5 === null || remW === null) continue;
+
+      if (!store.pools[pKey]) {
+        store.pools[pKey] = {
+          label: grp.label || (pKey === 'claude' ? 'Claude & GPT' : 'Gemini Models'),
+          points: []
+        };
+      }
+      const pts = store.pools[pKey].points;
+      const last = pts.length > 0 ? pts[pts.length - 1] : null;
+      const dt = last ? now - (Number(last[0]) || 0) : Infinity;
+      const diff5 = last && rem5 !== null && last[1] !== null ? Math.abs(rem5 - last[1]) : (last && rem5 !== last[1] ? 1 : 0);
+      const diffW = last && remW !== null && last[2] !== null ? Math.abs(remW - last[2]) : (last && remW !== last[2] ? 1 : 0);
+      const rstShift = last && rstW > 0 && Number(last[4]) > 0 ? Math.abs(rstW - Number(last[4])) > 3600 * 1000 : false;
+
+      // Detect suspected quota reset back to full -> trigger a fresh ResetGemini check once
+      if (pKey === 'gemini' && last && typeof last[2] === 'number' && remW !== null) {
+        const prevW = last[2];
+        const suspectedReset = (prevW < 97 && remW >= 98.5 && (remW - prevW >= 4)) ||
+          (prevW < 85 && remW >= 88 && (remW - prevW >= 15)) ||
+          (rstShift && remW >= 98.5 && prevW < 99);
+        if (suspectedReset && (!this._lastSuspectedResetFetchMs || now - this._lastSuspectedResetFetchMs > 5 * 60 * 1000)) {
+          this._lastSuspectedResetFetchMs = now;
+          void this.fetchResetGeminiResets(true);
+        }
+      }
+
+      if (!last || dt >= 5 * 60 * 1000 || diff5 >= 0.1 || diffW >= 0.1 || rstShift) {
+        pts.push([now, rem5, remW, rst5, rstW]);
+        if (pts.length > 100 && pts[0][0] < cutoff) {
+          const idx = pts.findIndex((p) => p[0] >= cutoff);
+          if (idx > 0) pts.splice(0, idx);
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveQuotaHistory();
+    }
+  }
+
+  cleanQuotaSeriesGlitches(points) {
+    if (!Array.isArray(points) || points.length === 0) return [];
+    // First drop any single-bucket records missing either 5h or weekly
+    const valid = points.filter((p) => Array.isArray(p) && typeof p[1] === 'number' && typeof p[2] === 'number');
+    if (valid.length < 3) return valid;
+    const out = [];
+    for (let i = 0; i < valid.length; i++) {
+      const cur = valid[i];
+      const prev = out.length > 0 ? out[out.length - 1] : null;
+      const next = i + 1 < valid.length ? valid[i + 1] : null;
+      if (prev && next) {
+        // Filter transient API spikes (e.g., 84.1 -> 100 -> 84.1 within 20 minutes)
+        const jumpedUp = (cur[2] - prev[2] >= 5) && cur[2] >= 98.5;
+        const droppedBack = Math.abs(next[2] - prev[2]) <= 3.5 && (next[0] - cur[0] <= 20 * 60 * 1000);
+        if (jumpedUp && droppedBack) {
+          continue;
+        }
+      }
+      out.push(cur);
+    }
+    return out;
+  }
+
+  detectQuotaResetEvents(points) {
+    const resets = [];
+    const cleaned = this.cleanQuotaSeriesGlitches(points);
+    if (!Array.isArray(cleaned) || cleaned.length < 2) return resets;
+    let lastCycleStartMs = 0;
+    let lastResetTs = 0;
+    let cycleMinWeek = 100;
+    let prevRemW = null;
+    let prevExpectedResetMs = 0;
+
+    for (let i = 0; i < cleaned.length; i++) {
+      const [ts, , remW, , rstW] = cleaned[i];
+      if (typeof remW !== 'number') continue;
+
+      if (lastCycleStartMs === 0) {
+        lastCycleStartMs = ts;
+        cycleMinWeek = remW;
+      } else if (remW < cycleMinWeek) {
+        cycleMinWeek = remW;
+      }
+
+      const jumpedToFull = prevRemW !== null && (
+        (prevRemW < 97 && remW >= 98.5 && (remW - prevRemW >= 4)) ||
+        (prevRemW < 85 && remW >= 88 && (remW - prevRemW >= 15))
+      );
+      const expectedShiftToFull = prevExpectedResetMs > 0 && rstW > 0 && (rstW - prevExpectedResetMs > 24 * 3600 * 1000) && remW >= 98.5 && prevRemW !== null && prevRemW < 99;
+
+      if ((jumpedToFull || expectedShiftToFull) && (!lastResetTs || (ts - lastResetTs >= 6 * 3600 * 1000))) {
+        // Confirm it does not snap right back to prevRemW within 45 minutes
+        let snappedBack = false;
+        for (let j = i + 1; j < cleaned.length && (cleaned[j][0] - ts) <= 45 * 60 * 1000; j++) {
+          if (typeof cleaned[j][2] === 'number' && Math.abs(cleaned[j][2] - prevRemW) <= 3.5) {
+            snappedBack = true;
+            break;
+          }
+        }
+        if (snappedBack) {
+          prevRemW = remW;
+          continue;
+        }
+
+        const elapsedMs = lastCycleStartMs > 0 ? Math.max(0, ts - lastCycleStartMs) : 0;
+        let isSudden = false;
+        if (prevExpectedResetMs > 0 && ts < prevExpectedResetMs - 3 * 3600 * 1000) {
+          isSudden = true;
+        } else if (elapsedMs > 0 && elapsedMs < 6.2 * 24 * 3600 * 1000 && resets.length > 0) {
+          isSudden = true;
+        } else if (elapsedMs > 0 && elapsedMs < 5.5 * 24 * 3600 * 1000 && cycleMinWeek < 85) {
+          isSudden = true;
+        }
+        resets.push({
+          ts,
+          type: isSudden ? 'sudden' : 'weekly',
+          fromPct: prevRemW,
+          toPct: remW,
+          elapsedMs,
+          expectedResetMs: prevExpectedResetMs || 0
+        });
+        lastCycleStartMs = ts;
+        lastResetTs = ts;
+        cycleMinWeek = remW;
+      }
+
+      prevRemW = remW;
+      if (rstW > 0) prevExpectedResetMs = rstW;
+    }
+    return resets;
+  }
+
+  async handleQuotaHistoryRequest(query = {}) {
+    const store = this.ensureQuotaHistoryLoaded();
+    const rawRange = String(query.range || '7d');
+    const rangeMap = { today: '24h', week: '7d', month: '30d' };
+    const normRange = rangeMap[rawRange] || rawRange;
+    const allowedRanges = new Set(['cycle', '24h', '7d', '14d', '30d', 'all', 'custom']);
+    const range = allowedRanges.has(normRange) ? normRange : '7d';
+    const poolKeys = Object.keys(store.pools || {});
+    const reqPool = this.normalizePoolKey(query.pool || (poolKeys.includes('gemini') ? 'gemini' : (poolKeys[0] || 'gemini')));
+    const poolObj = (store.pools && store.pools[reqPool]) || { label: reqPool === 'claude' ? 'Claude & GPT' : 'Gemini Models', points: [] };
+    const rawPts = Array.isArray(poolObj.points) ? poolObj.points : [];
+    const allPts = this.cleanQuotaSeriesGlitches(rawPts);
+
+    const now = Date.now();
+    const localResets = this.detectQuotaResetEvents(allPts);
+    const officialEvents = reqPool === 'gemini'
+      ? await this.fetchResetGeminiResets(false)
+      : [];
+
+    const activeGrpPre = this.cachedQuota && Array.isArray(this.cachedQuota.groups)
+      ? this.cachedQuota.groups.find((g) => this.normalizePoolKey(g.key || g.label) === reqPool)
+      : null;
+    const bWPre = activeGrpPre && Array.isArray(activeGrpPre.buckets) ? activeGrpPre.buckets.find((b) => b.windowKind === 'weekly') : null;
+    const curResetWeekMs = bWPre && typeof bWPre.resetMs === 'number' ? bWPre.resetMs : 0;
+
+    let windowStartMs = now - 7 * 24 * 3600 * 1000;
+    let windowEndMs = now;
+    if (range === 'cycle') {
+      const lastLocalResetTs = localResets.length > 0 ? localResets[localResets.length - 1].ts : 0;
+      const cycleFromReset = curResetWeekMs > now ? (curResetWeekMs - 7 * 24 * 3600 * 1000) : 0;
+      windowStartMs = Math.max(lastLocalResetTs, cycleFromReset) || (now - 7 * 24 * 3600 * 1000);
+    } else if (range === '24h') {
+      windowStartMs = now - 24 * 3600 * 1000;
+    } else if (range === '14d') {
+      windowStartMs = now - 14 * 24 * 3600 * 1000;
+    } else if (range === '30d') {
+      windowStartMs = now - 30 * 24 * 3600 * 1000;
+    } else if (range === 'all') {
+      windowStartMs = allPts.length > 0 ? allPts[0][0] : (now - 30 * 24 * 3600 * 1000);
+    } else if (range === 'custom') {
+      const s = Number(query.startMs);
+      const e = Number(query.endMs);
+      if (Number.isFinite(s) && s > 0) windowStartMs = s;
+      if (Number.isFinite(e) && e > windowStartMs) windowEndMs = Math.min(now, e);
+    }
+
+    // Merge official resetgemini.com sudden resets (priority) with local detected resets
+    const mergedResets = [];
+    const matchedOfficialIdx = new Set();
+    for (const lr of localResets) {
+      let matched = null;
+      for (let oi = 0; oi < officialEvents.length; oi++) {
+        const oe = officialEvents[oi];
+        // Local observation may occur up to 36h after the official announcement when user next opens app
+        if (lr.ts >= oe.ts - 6 * 3600 * 1000 && lr.ts <= oe.ts + 36 * 3600 * 1000) {
+          matched = oe;
+          matchedOfficialIdx.add(oi);
+          break;
+        }
+      }
+      if (matched) {
+        mergedResets.push({
+          ts: matched.ts,
+          observedTs: lr.ts,
+          type: 'sudden',
+          source: 'resetgemini',
+          title: matched.title,
+          summary: matched.summary,
+          link: matched.link,
+          fromPct: lr.fromPct,
+          toPct: lr.toPct,
+          elapsedMs: lr.elapsedMs
+        });
+      } else {
+        mergedResets.push({ ...lr, source: 'local' });
+      }
+    }
+    // Also include official resetgemini.com events inside the chart window even if app was offline then
+    for (let oi = 0; oi < officialEvents.length; oi++) {
+      if (matchedOfficialIdx.has(oi)) continue;
+      const oe = officialEvents[oi];
+      if (oe.ts >= windowStartMs && oe.ts <= windowEndMs) {
+        mergedResets.push({
+          ts: oe.ts,
+          type: 'sudden',
+          source: 'resetgemini',
+          title: oe.title,
+          summary: oe.summary,
+          link: oe.link,
+          fromPct: null,
+          toPct: 100,
+          elapsedMs: 0
+        });
+      }
+    }
+    mergedResets.sort((a, b) => a.ts - b.ts);
+    const allResets = mergedResets;
+    const inWindow = allPts.filter((p) => p[0] >= windowStartMs && p[0] <= windowEndMs);
+    const prevBefore = range === 'cycle' ? [] : allPts.filter((p) => p[0] < windowStartMs).slice(-1);
+    const seriesRaw = prevBefore.length > 0 && inWindow.length > 0
+      ? [[windowStartMs, prevBefore[0][1], prevBefore[0][2], prevBefore[0][3], prevBefore[0][4]], ...inWindow]
+      : inWindow;
+
+    const windowResets = allResets.filter((r) => r.ts >= windowStartMs && r.ts <= windowEndMs);
+    const resetTsSet = new Set();
+    for (const r of windowResets) {
+      resetTsSet.add(r.ts);
+      if (r.observedTs) resetTsSet.add(r.observedTs);
+    }
+
+    let weekDropTotal = 0;
+    let fiveHDropTotal = 0;
+    let minWeek = null;
+    let min5h = null;
+    let peak5hUsed = 0;
+    let runningLowW = null;
+    let runningLow5 = null;
+    for (const p of seriesRaw) {
+      const ts = p[0];
+      const r5 = typeof p[1] === 'number' ? p[1] : null;
+      const rW = typeof p[2] === 'number' ? p[2] : null;
+      if (rW !== null) {
+        if (minWeek === null || rW < minWeek) minWeek = rW;
+        if (resetTsSet.has(ts)) {
+          // On a real reset, start a fresh cycle baseline (assume reset back to 100%, so if first sample is 96.7%, count 3.3% used)
+          if (rW < 100) weekDropTotal += (100 - rW);
+          runningLowW = rW;
+        } else if (runningLowW === null) {
+          runningLowW = rW;
+        } else if (rW < runningLowW) {
+          weekDropTotal += (runningLowW - rW);
+          runningLowW = rW;
+        }
+      }
+      if (r5 !== null) {
+        if (min5h === null || r5 < min5h) min5h = r5;
+        const used5 = Math.max(0, 100 - r5);
+        if (used5 > peak5hUsed) peak5hUsed = used5;
+        if (runningLow5 === null) {
+          runningLow5 = r5;
+        } else if (r5 < runningLow5) {
+          fiveHDropTotal += (runningLow5 - r5);
+          runningLow5 = r5;
+        } else if (r5 - runningLow5 >= 3) {
+          // 5h window refreshed/recovered
+          runningLow5 = r5;
+        }
+      }
+    }
+    let sampled = seriesRaw;
+    const maxPts = 180;
+    if (seriesRaw.length > maxPts) {
+      const step = (seriesRaw.length - 1) / (maxPts - 1);
+      const keep = new Set([0, seriesRaw.length - 1]);
+      for (let k = 0; k < maxPts; k++) keep.add(Math.round(k * step));
+      for (let i = 0; i < seriesRaw.length; i++) {
+        if (resetTsSet.has(seriesRaw[i][0])) {
+          keep.add(i);
+          if (i > 0) keep.add(i - 1);
+        }
+      }
+      sampled = [...keep].sort((a, b) => a - b).map((i) => seriesRaw[i]);
+    }
+
+    const activeGrp = this.cachedQuota && Array.isArray(this.cachedQuota.groups)
+      ? this.cachedQuota.groups.find((g) => this.normalizePoolKey(g.key || g.label) === reqPool)
+      : null;
+    const b5 = activeGrp && Array.isArray(activeGrp.buckets) ? activeGrp.buckets.find((b) => b.windowKind === '5h') : null;
+    const bW = activeGrp && Array.isArray(activeGrp.buckets) ? activeGrp.buckets.find((b) => b.windowKind === 'weekly') : null;
+    const lastPt = allPts.length > 0 ? allPts[allPts.length - 1] : null;
+
+    const dailyTimeline = this.buildQuotaDailyTimeline(allPts, allResets);
+    const weeklyTimeline = this.buildQuotaWeeklyTimeline(allPts, allResets);
+
+    return {
+      ok: true,
+      pool: reqPool,
+      poolLabel: poolObj.label || reqPool,
+      pools: (poolKeys.length > 0 ? poolKeys : ['gemini']).map((k) => ({
+        key: k,
+        label: (store.pools[k] && store.pools[k].label) || k,
+        count: (store.pools[k] && Array.isArray(store.pools[k].points)) ? store.pools[k].points.length : 0
+      })),
+      range,
+      windowStartMs,
+      windowEndMs,
+      earliestTs: allPts.length > 0 ? allPts[0][0] : 0,
+      totalStoredPoints: allPts.length,
+      current: {
+        rem5h: b5 && typeof b5.remainingPct === 'number' ? b5.remainingPct : (lastPt ? lastPt[1] : null),
+        remWeek: bW && typeof bW.remainingPct === 'number' ? bW.remainingPct : (lastPt ? lastPt[2] : null),
+        reset5hMs: b5 && typeof b5.resetMs === 'number' ? b5.resetMs : 0,
+        resetWeekMs: bW && typeof bW.resetMs === 'number' ? bW.resetMs : 0
+      },
+      summary: {
+        weekDropTotal: Math.round(weekDropTotal * 10) / 10,
+        fiveHDropTotal: Math.round(fiveHDropTotal * 10) / 10,
+        minWeek: minWeek !== null ? Math.round(minWeek * 10) / 10 : null,
+        peak5hUsed: Math.round(peak5hUsed * 10) / 10,
+        weeklyResetCount: windowResets.filter((r) => r.type === 'weekly').length,
+        suddenResetCount: windowResets.filter((r) => r.type === 'sudden').length
+      },
+      points: sampled.map((p) => ({ ts: p[0], rem5h: p[1], remWeek: p[2] })),
+      resets: windowResets,
+      allResetsCount: allResets.length,
+      dailyTimeline,
+      weeklyTimeline,
+      groups: (this.cachedQuota && Array.isArray(this.cachedQuota.groups)) ? this.cachedQuota.groups : []
+    };
+  }
+
+  localDateKeyFromMs(ts) {
+    const d = new Date(ts);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  calcFiveHDropForPoints(pts) {
+    let drop = 0;
+    let low5 = null;
+    for (const p of pts) {
+      const r5 = typeof p[1] === 'number' ? p[1] : null;
+      if (r5 === null) continue;
+      if (low5 === null) {
+        low5 = r5;
+      } else if (r5 < low5) {
+        drop += (low5 - r5);
+        low5 = r5;
+      } else if (r5 - low5 >= 3) {
+        low5 = r5;
+      }
+    }
+    return Math.round(drop * 10) / 10;
+  }
+
+  buildQuotaDailyTimeline(allPts, allResets) {
+    if (!Array.isArray(allPts) || allPts.length === 0) return [];
+    const firstTs = allPts[0][0];
+    const lastTs = Math.max(Date.now(), allPts[allPts.length - 1][0]);
+
+    // Map points by local date
+    const ptsByDate = new Map();
+    for (const p of allPts) {
+      const dk = this.localDateKeyFromMs(p[0]);
+      if (!ptsByDate.has(dk)) ptsByDate.set(dk, []);
+      ptsByDate.get(dk).push(p);
+    }
+
+    // Only keep resets that occurred on or after earliest stored point
+    const relevantResets = (Array.isArray(allResets) ? allResets : [])
+      .filter((r) => r && (r.observedTs || r.ts) >= firstTs)
+      .sort((a, b) => (a.observedTs || a.ts) - (b.observedTs || b.ts));
+    const resetsByDate = new Map();
+    for (const r of relevantResets) {
+      const effTs = r.observedTs || r.ts;
+      const dk = this.localDateKeyFromMs(effTs);
+      if (!resetsByDate.has(dk)) resetsByDate.set(dk, []);
+      resetsByDate.get(dk).push({ ...r, effTs });
+    }
+
+    // Walk every calendar day from firstTs to today
+    const itemsAsc = [];
+    const curDay = new Date(firstTs);
+    curDay.setHours(0, 0, 0, 0);
+    const endDay = new Date(lastTs);
+    endDay.setHours(0, 0, 0, 0);
+
+    let carryRemW = typeof allPts[0][2] === 'number' ? allPts[0][2] : 100;
+    const round1 = (v) => Math.round(v * 10) / 10;
+
+    while (curDay.getTime() <= endDay.getTime()) {
+      const dk = this.localDateKeyFromMs(curDay.getTime());
+      const dayPts = ptsByDate.get(dk) || [];
+      const dayResets = resetsByDate.get(dk) || [];
+
+      if (dayResets.length === 0) {
+        const startRem = round1(carryRemW);
+        let minDayW = startRem;
+        for (const p of dayPts) {
+          if (typeof p[2] === 'number' && p[2] < minDayW) minDayW = p[2];
+        }
+        const endRem = round1(Math.max(0, Math.min(startRem, minDayW)));
+        const usedWeek = round1(Math.max(0, startRem - endRem));
+        const used5h = this.calcFiveHDropForPoints(dayPts);
+        itemsAsc.push({
+          kind: 'day',
+          dateKey: dk,
+          label: dk.slice(5).replace('-', '/'),
+          startRem,
+          endRem,
+          usedWeek,
+          used5h,
+          hasData: dayPts.length > 0
+        });
+        carryRemW = endRem;
+      } else {
+        // Split day around each reset event so green + purple always equals segment startRem
+        let cursorIdx = 0;
+        for (let ri = 0; ri < dayResets.length; ri++) {
+          const r = dayResets[ri];
+          const beforePts = [];
+          while (cursorIdx < dayPts.length && dayPts[cursorIdx][0] < r.effTs) {
+            beforePts.push(dayPts[cursorIdx]);
+            cursorIdx += 1;
+          }
+          if (beforePts.length > 0) {
+            const startRem = round1(carryRemW);
+            let minSegW = startRem;
+            for (const p of beforePts) {
+              if (typeof p[2] === 'number' && p[2] < minSegW) minSegW = p[2];
+            }
+            const endRem = round1(Math.max(0, Math.min(startRem, minSegW)));
+            const usedWeek = round1(Math.max(0, startRem - endRem));
+            itemsAsc.push({
+              kind: 'day',
+              dateKey: dk,
+              label: dk.slice(5).replace('-', '/') + ' 重置前',
+              startRem,
+              endRem,
+              usedWeek,
+              used5h: this.calcFiveHDropForPoints(beforePts),
+              hasData: true
+            });
+            carryRemW = endRem;
+          }
+          itemsAsc.push({
+            kind: 'reset',
+            dateKey: dk,
+            ts: r.ts,
+            type: r.type,
+            source: r.source || 'local',
+            title: r.title || '',
+            summary: r.summary || '',
+            link: r.link || '',
+            fromPct: typeof r.fromPct === 'number' ? round1(r.fromPct) : round1(carryRemW),
+            toPct: typeof r.toPct === 'number' ? round1(r.toPct) : 100,
+            elapsedMs: r.elapsedMs || 0
+          });
+          carryRemW = 100;
+        }
+        const afterPts = dayPts.slice(cursorIdx);
+        const startRem = 100;
+        let minAfterW = 100;
+        for (const p of afterPts) {
+          if (typeof p[2] === 'number' && p[2] < minAfterW) minAfterW = p[2];
+        }
+        const endRem = round1(Math.max(0, Math.min(startRem, minAfterW)));
+        const usedWeek = round1(Math.max(0, startRem - endRem));
+        itemsAsc.push({
+          kind: 'day',
+          dateKey: dk,
+          label: dk.slice(5).replace('-', '/') + (dayResets.length > 0 ? ' 重置后' : ''),
+          startRem,
+          endRem,
+          usedWeek,
+          used5h: this.calcFiveHDropForPoints(afterPts),
+          hasData: afterPts.length > 0
+        });
+        carryRemW = endRem;
+      }
+
+      curDay.setDate(curDay.getDate() + 1);
+    }
+
+    return itemsAsc.reverse();
+  }
+
+  buildQuotaWeeklyTimeline(allPts, allResets) {
+    if (!Array.isArray(allPts) || allPts.length === 0) return [];
+    const firstTs = allPts[0][0];
+    const relevantResets = (Array.isArray(allResets) ? allResets : [])
+      .filter((r) => r && (r.observedTs || r.ts) > firstTs)
+      .sort((a, b) => (a.observedTs || a.ts) - (b.observedTs || b.ts));
+
+    const itemsAsc = [];
+    const round1 = (v) => Math.round(v * 10) / 10;
+    let segStartIdx = 0;
+    let segStartRem = typeof allPts[0][2] === 'number' ? allPts[0][2] : 100;
+
+    const pushCycleSegment = (pts, startRem, isCurrent) => {
+      if (!pts.length) return;
+      const startDk = this.localDateKeyFromMs(pts[0][0]);
+      const endDk = this.localDateKeyFromMs(pts[pts.length - 1][0]);
+      let minW = startRem;
+      for (const p of pts) {
+        if (typeof p[2] === 'number' && p[2] < minW) minW = p[2];
+      }
+      const endRem = round1(Math.max(0, Math.min(startRem, minW)));
+      const usedWeek = round1(Math.max(0, startRem - endRem));
+      const label = startDk.slice(5).replace('-', '/') + ' ~ ' + endDk.slice(5).replace('-', '/') + (isCurrent ? ' (当前)' : '');
+      itemsAsc.push({
+        kind: 'week',
+        dateKey: endDk,
+        label,
+        startRem: round1(startRem),
+        endRem,
+        usedWeek,
+        used5h: this.calcFiveHDropForPoints(pts),
+        hasData: true
+      });
+    };
+
+    for (const r of relevantResets) {
+      const effTs = r.observedTs || r.ts;
+      const beforePts = [];
+      while (segStartIdx < allPts.length && allPts[segStartIdx][0] < effTs) {
+        beforePts.push(allPts[segStartIdx]);
+        segStartIdx += 1;
+      }
+      pushCycleSegment(beforePts, segStartRem, false);
+      itemsAsc.push({
+        kind: 'reset',
+        dateKey: this.localDateKeyFromMs(r.ts),
+        ts: r.ts,
+        type: r.type,
+        source: r.source || 'local',
+        title: r.title || '',
+        summary: r.summary || '',
+        link: r.link || '',
+        fromPct: typeof r.fromPct === 'number' ? round1(r.fromPct) : null,
+        toPct: typeof r.toPct === 'number' ? round1(r.toPct) : 100,
+        elapsedMs: r.elapsedMs || 0
+      });
+      segStartRem = 100;
+    }
+
+    const tailPts = allPts.slice(segStartIdx);
+    pushCycleSegment(tailPts, segStartRem, true);
+    return itemsAsc.reverse();
   }
 
   loadTurnBaselines() {
@@ -7666,6 +8443,15 @@ class AgyCockpitServer {
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/quota-history') {
+      if (query.refresh === '1') {
+        await this.refreshQuotaSummary({ maxAgeMs: 5000, forceRemote: true });
+      }
+      const payload = await this.handleQuotaHistoryRequest(query);
+      sendJson(res, 200, payload);
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/models') {
       const forceRefresh = query.refresh === '1';
       const catalog = await this.getModelsCatalog(forceRefresh);
@@ -8172,6 +8958,7 @@ class AgyCockpitServer {
         // Local assembled plugin: skip upstream agy-cockpit remote update overwrite
         this.pluginUpdateTimer = setInterval(() => void this.checkPluginUpdate(false), PLUGIN_UPDATE_CHECK_INTERVAL_MS);
         this.pluginUpdateTimer.unref?.();
+        void this.fetchResetGeminiResets(true);
         this.turnQuotaTimer = setInterval(() => {
           void this.syncTrajectoriesFromLanguageServer(false);
         }, 5000);
