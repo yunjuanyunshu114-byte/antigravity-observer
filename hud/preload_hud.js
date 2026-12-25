@@ -1,10 +1,340 @@
 // ===== GEMINI_NEKO_HUD_BEGIN =====
 (function () {
   try {
-    if (window.top !== window || globalThis.__GEMINI_NEKO_PRELOAD_HUD__) return;
-    globalThis.__GEMINI_NEKO_PRELOAD_HUD__ = true;
+    const rawCdpBoot =
+      (typeof window === 'object' && window && window.__NEKO_CDP_BOOT__ && typeof window.__NEKO_CDP_BOOT__ === 'object')
+        ? { ...window.__NEKO_CDP_BOOT__ }
+        : null;
+    if (typeof window === 'object' && window && Object.prototype.hasOwnProperty.call(window, '__NEKO_CDP_BOOT__')) {
+      try {
+        delete window.__NEKO_CDP_BOOT__;
+      } catch {
+        window.__NEKO_CDP_BOOT__ = undefined;
+      }
+    }
 
-    const { ipcRenderer } = require('electron');
+    if (typeof window !== 'object' || !window || window.top !== window) return;
+
+    const RUNTIME_MODE = (rawCdpBoot && rawCdpBoot.mode === 'cdp') ? 'cdp' : 'asar';
+    const CDP_API_BASE = RUNTIME_MODE === 'cdp' ? String(rawCdpBoot.apiBase || '').replace(/\/+$/, '') : '';
+    const CDP_AUTH_TOKEN = RUNTIME_MODE === 'cdp' ? String(rawCdpBoot.token || '') : '';
+    const CDP_INSTANCE_SIG = RUNTIME_MODE === 'cdp' ? String(rawCdpBoot.sig || '') : '';
+
+    const getDocHudMode = () => {
+      const docEl = typeof document !== 'undefined' && document && document.documentElement;
+      if (!docEl) return '';
+      return (docEl.dataset && docEl.dataset.geminiNekoHudMode) || docEl.getAttribute('data-gemini-neko-hud') || '';
+    };
+    const setDocHudMode = (mode) => {
+      const docEl = typeof document !== 'undefined' && document && document.documentElement;
+      if (!docEl) return;
+      if (mode) {
+        if (docEl.dataset) docEl.dataset.geminiNekoHudMode = mode;
+        docEl.setAttribute('data-gemini-neko-hud', mode);
+      } else {
+        if (docEl.dataset) delete docEl.dataset.geminiNekoHudMode;
+        docEl.removeAttribute('data-gemini-neko-hud');
+      }
+    };
+
+    if (RUNTIME_MODE === 'asar') {
+      if (globalThis.__GEMINI_NEKO_PRELOAD_HUD__) return;
+      if (getDocHudMode() === 'cdp') {
+        try {
+          document.dispatchEvent(new CustomEvent('gemini-neko-hud-dispose-cdp'));
+        } catch {}
+      }
+      globalThis.__GEMINI_NEKO_PRELOAD_HUD__ = true;
+      setDocHudMode('asar');
+    } else {
+      if (!CDP_API_BASE) return;
+      const existingMode = getDocHudMode();
+      if (existingMode === 'asar' || (!existingMode && document.getElementById('gemini-neko-pet-root'))) {
+        return;
+      }
+      if (typeof window.__GEMINI_NEKO_HUD_DISPOSE__ === 'function') {
+        if (
+          CDP_INSTANCE_SIG &&
+          window.__GEMINI_NEKO_CDP_SIG__ === CDP_INSTANCE_SIG &&
+          (document.getElementById('gemini-neko-pet-root') || document.getElementById('gemini-neko-hud-style'))
+        ) {
+          return;
+        }
+        try {
+          window.__GEMINI_NEKO_HUD_DISPOSE__();
+        } catch {}
+      }
+      window.__GEMINI_NEKO_CDP_SIG__ = CDP_INSTANCE_SIG;
+      setDocHudMode('cdp');
+    }
+
+    const ipcRenderer = RUNTIME_MODE === 'asar'
+      ? (typeof require === 'function' ? (require('electron') || {}).ipcRenderer : null)
+      : null;
+    if (RUNTIME_MODE === 'asar' && !ipcRenderer) return;
+
+    let hudDisposed = false;
+    const hudAbort = new AbortController();
+    let domMutationObs = null;
+    let domObsThrottleTimer = null;
+    let domObsRafId = 0;
+    let domObsLastRunAt = 0;
+    let domObsRafScheduled = false;
+    let windowResizeTimer = null;
+    const navSyncTimers = new Set();
+
+    const HUD_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    async function cdpFetchJson(reqPath, options = {}) {
+      const headers = { Accept: 'application/json' };
+      if (CDP_AUTH_TOKEN) headers['X-Sidecar-Token'] = CDP_AUTH_TOKEN;
+      const fetchOpts = { method: options.method || 'GET', headers };
+      if (options.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        fetchOpts.body = JSON.stringify(options.body);
+      }
+      const res = await fetch(`${CDP_API_BASE}${reqPath}`, fetchOpts);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const err = new Error((data && data.error) || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function readFileAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('读取文件失败'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function pickFileAndUpload({ accept, maxBytes, tooLargeError, endpoint, buildBody }) {
+      if (hudDisposed || !document.body) {
+        return Promise.resolve({ ok: false, canceled: true });
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        let focusTimer = null;
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = accept;
+        input.setAttribute('data-gn-file-picker', '1');
+        input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+
+        const cleanup = () => {
+          if (focusTimer) {
+            clearTimeout(focusTimer);
+            focusTimer = null;
+          }
+          try { window.removeEventListener('focus', onWindowFocus, true); } catch {}
+          try { hudAbort.signal.removeEventListener('abort', onAbort); } catch {}
+          try { input.remove(); } catch {}
+        };
+
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(result);
+        };
+
+        const onAbort = () => finish({ ok: false, canceled: true });
+        const onWindowFocus = () => {
+          if (settled || focusTimer) return;
+          focusTimer = setTimeout(() => {
+            focusTimer = null;
+            if (!settled && (!input.files || input.files.length === 0)) {
+              finish({ ok: false, canceled: true });
+            }
+          }, 350);
+        };
+
+        input.addEventListener('cancel', () => finish({ ok: false, canceled: true }), { once: true });
+        input.addEventListener('change', async () => {
+          const file = input.files && input.files[0];
+          if (!file) {
+            finish({ ok: false, canceled: true });
+            return;
+          }
+          if (typeof file.size === 'number' && (file.size <= 0 || file.size > maxBytes)) {
+            finish({ ok: false, error: tooLargeError });
+            return;
+          }
+          try {
+            const dataUrl = await readFileAsDataUrl(file);
+            if (hudDisposed) {
+              finish({ ok: false, canceled: true });
+              return;
+            }
+            const res = await cdpFetchJson(endpoint, {
+              method: 'POST',
+              body: buildBody(file, dataUrl)
+            });
+            finish(res || { ok: false, error: '上传失败' });
+          } catch (err) {
+            finish({ ok: false, error: (err && err.message) || '上传失败' });
+          }
+        }, { once: true });
+
+        window.addEventListener('focus', onWindowFocus, true);
+        hudAbort.signal.addEventListener('abort', onAbort, { once: true });
+        document.body.appendChild(input);
+        try {
+          input.click();
+        } catch (err) {
+          finish({ ok: false, error: (err && err.message) || '打开文件选择器失败' });
+        }
+      });
+    }
+
+    function makeEmptyBreakdown(id, conv) {
+      return {
+        id: id || '',
+        currentTokens: conv ? (conv.contextTokens || 0) : 0,
+        observedCeiling: conv ? (conv.contextMaxTokens || 0) : 0,
+        contextSource: conv ? (conv.contextSource || 'server') : 'none',
+        compactCount: conv ? (conv.compactions || 0) : 0,
+        rounds: conv ? (conv.rounds || 0) : 0,
+        steps: conv ? (conv.steps || 0) : 0,
+        tokPerSec: conv ? (conv.tokPerSec || 0) : 0,
+        ttftMs: conv ? (conv.ttftMs || 0) : 0,
+        cacheHitPct: conv ? (conv.cacheHitPct ?? null) : null,
+        totalInputTokens: conv ? (conv.inputTokens || 0) : 0,
+        totalCacheReadTokens: conv ? (conv.cacheReadTokens || 0) : 0,
+        totalOutputTokens: conv ? (conv.outputTokens || 0) : 0,
+        totalTokens: conv ? (conv.totalTokens || 0) : 0,
+        serverTokenBreakdown: conv ? (conv.tokenBreakdown || null) : null,
+        categories: [],
+        activeSkills: [],
+        heaviestSteps: [],
+        topFiles: []
+      };
+    }
+
+    async function invokeHud(channel, ...args) {
+      if (RUNTIME_MODE === 'asar') {
+        return ipcRenderer.invoke(channel, ...args);
+      }
+
+      switch (channel) {
+        case 'neko-hud:get-boot':
+          return cdpFetchJson('/api/hud/boot');
+        case 'neko-hud:save-prefs': {
+          const patch = (args[0] && typeof args[0] === 'object') ? args[0] : {};
+          const saved = await cdpFetchJson('/api/hud/prefs', { method: 'POST', body: patch });
+          if (patch.cdpInjectionEnabled === false && saved && saved.cdpInjectionEnabled === false) {
+            setTimeout(() => {
+              disposeHud();
+            }, 120);
+          }
+          return saved;
+        }
+        case 'neko-hud:record-turn-quota':
+          return cdpFetchJson('/api/hud/record-turn-quota', {
+            method: 'POST',
+            body: (args[0] && typeof args[0] === 'object') ? args[0] : {}
+          });
+        case 'neko-hud:get-side-pane-bounds':
+          return { active: false, left: 0, rightInset: 0, top: 0, bottom: 0, rects: [] };
+        case 'neko-hud:set-overlay-active': {
+          const next = Boolean(args[0]);
+          try {
+            const setPortal =
+              window.electronNative &&
+              window.electronNative.wcvBrowser &&
+              window.electronNative.wcvBrowser.setPortalOverlayOpen;
+            if (typeof setPortal === 'function') {
+              await Promise.resolve(setPortal(next));
+              return { ok: true, changed: true, active: next };
+            }
+          } catch {}
+          return { ok: false, changed: false, active: next };
+        }
+        case 'neko-hud:pick-frame':
+          return pickFileAndUpload({
+            accept: '.png,.webp,.jpg,.jpeg,.gif,image/png,image/webp,image/jpeg,image/gif',
+            maxBytes: 6 * 1024 * 1024,
+            tooLargeError: '图片为空或超过 6MB 限制',
+            endpoint: '/api/hud/upload-frame',
+            buildBody: (file, dataUrl) => ({
+              frameKey: args[0] || 'idle',
+              fileName: file.name || 'custom.png',
+              dataUrl
+            })
+          });
+        case 'neko-hud:reset-frames':
+          return cdpFetchJson('/api/hud/reset-frames', {
+            method: 'POST',
+            body: { frameKey: typeof args[0] === 'string' ? args[0] : '' }
+          });
+        case 'neko-hud:pick-audio':
+          return pickFileAndUpload({
+            accept: '.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm,audio/*',
+            maxBytes: 8 * 1024 * 1024,
+            tooLargeError: '音频文件为空或超过 8MB 限制',
+            endpoint: '/api/hud/upload-audio',
+            buildBody: (file, dataUrl) => ({
+              slot: args[0] || 'release',
+              fileName: file.name || 'custom.wav',
+              dataUrl
+            })
+          });
+        case 'neko-hud:reset-audio':
+          return cdpFetchJson('/api/hud/reset-audio', {
+            method: 'POST',
+            body: { slot: typeof args[0] === 'string' ? args[0] : '' }
+          });
+        case 'neko-hud:get-state': {
+          const convId = typeof args[0] === 'string' ? args[0].trim().toLowerCase() : '';
+          const forceArg = args[1];
+          const qs = new URLSearchParams();
+          qs.set('convId', convId);
+          qs.set('strict', '1');
+          if (forceArg === 'turn-end') {
+            qs.set('force', 'turn-end');
+          } else if (forceArg === 'busy') {
+            qs.set('mode', 'busy');
+          } else if (forceArg) {
+            qs.set('force', '1');
+            qs.set('refresh', '1');
+          }
+          return cdpFetchJson(`/api/hud/state?${qs.toString()}`);
+        }
+        case 'neko-hud:forget-account':
+          return cdpFetchJson('/api/account-quotas/forget', {
+            method: 'POST',
+            body: { email: String(args[0] || '').trim().toLowerCase() }
+          });
+        case 'neko-hud:get-breakdown': {
+          const cleanId = typeof args[0] === 'string' ? args[0].trim().toLowerCase() : '';
+          if (!HUD_UUID_RE.test(cleanId)) {
+            return makeEmptyBreakdown('', null);
+          }
+          try {
+            const res = await cdpFetchJson(`/api/context-breakdown?id=${encodeURIComponent(cleanId)}`);
+            if (res && !res.error) return res;
+          } catch {}
+          const stateConv = (hud && hud.state && hud.state.conv && String(hud.state.conv.id || '').toLowerCase() === cleanId)
+            ? hud.state.conv
+            : null;
+          return makeEmptyBreakdown(cleanId, stateConv);
+        }
+        case 'neko-hud:list-conversations':
+          return cdpFetchJson('/api/hud/conversations').catch(() => []);
+        case 'neko-hud:get-daily-tokens': {
+          const nDays = Math.max(1, Math.min(366, parseInt(String(args[0] || '14'), 10) || 14));
+          const qs = new URLSearchParams({ days: String(nDays) });
+          if (args[1]) qs.set('refresh', '1');
+          return cdpFetchJson(`/api/daily-tokens?${qs.toString()}`);
+        }
+        default:
+          return null;
+      }
+    }
 
     const IDS = {
       style: 'gemini-neko-hud-style',
@@ -974,6 +1304,52 @@
   font-weight: 600;
   margin-bottom: 5px;
 }
+.gn-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: color-mix(in srgb, var(--foreground, #fff) 6%, transparent);
+  color: var(--muted-foreground, #a1a1aa);
+}
+.gn-mode-badge::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.gn-mode-badge.is-cdp {
+  background: rgba(16, 185, 129, 0.14);
+  color: color-mix(in srgb, #10b981 78%, var(--foreground, #d1fae5));
+  border-color: rgba(16, 185, 129, 0.34);
+}
+.gn-mode-badge.is-asar {
+  background: rgba(139, 92, 246, 0.14);
+  color: color-mix(in srgb, #8b5cf6 78%, var(--foreground, #ede9fe));
+  border-color: rgba(139, 92, 246, 0.34);
+}
+.gn-mode-note {
+  margin-top: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 1.42;
+  background: color-mix(in srgb, var(--foreground, #fff) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border, rgba(255, 255, 255, 0.1)) 85%, transparent);
+  color: var(--muted-foreground, #a1a1aa);
+}
+.gn-mode-note.is-warn {
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: color-mix(in srgb, #f59e0b 82%, var(--foreground, #fef3c7));
+}
 .gn-range {
   width: 100%;
   accent-color: var(--foreground, #e4e4e7);
@@ -1443,9 +1819,42 @@
       return [];
     }
 
+    function hasAnyVisibleEl(selector, root, fromEnd = false) {
+      const scope = root || document;
+      if (typeof scope.querySelectorAll === 'function') {
+        const list = scope.querySelectorAll(selector);
+        if (fromEnd) {
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            if (isVisibleEl(list[i])) return true;
+          }
+        } else {
+          for (let i = 0; i < list.length; i += 1) {
+            if (isVisibleEl(list[i])) return true;
+          }
+        }
+        return false;
+      }
+      if (typeof scope.querySelector === 'function') {
+        const single = scope.querySelector(selector);
+        return Boolean(single && isVisibleEl(single));
+      }
+      return false;
+    }
+
     function findVisibleEl(selector, root) {
-      const list = queryVisibleAll(selector, root);
-      return list.length > 0 ? list[0] : null;
+      const scope = root || document;
+      if (typeof scope.querySelectorAll === 'function') {
+        const list = scope.querySelectorAll(selector);
+        for (let i = 0; i < list.length; i += 1) {
+          if (isVisibleEl(list[i])) return list[i];
+        }
+        return null;
+      }
+      if (typeof scope.querySelector === 'function') {
+        const single = scope.querySelector(selector);
+        return single && isVisibleEl(single) ? single : null;
+      }
+      return null;
     }
 
     function detectActiveConvId() {
@@ -1468,7 +1877,7 @@
         if (/^[0-9a-f-]{8,}$/i.test(attr)) {
           const domId = attr.toLowerCase();
           if (!urlConvId && locPath) {
-            const hasViewMsg = queryVisibleAll('[data-testid="user-input-step"], [data-testid="planner-response-text"]', activeView).length > 0;
+            const hasViewMsg = hasAnyVisibleEl('[data-testid="user-input-step"], [data-testid="planner-response-text"]', activeView, true);
             if (!hasViewMsg && (!docTitle || docTitle === 'Antigravity')) {
               return '';
             }
@@ -1477,7 +1886,7 @@
         }
       }
 
-      const hasAnyVisibleMsg = queryVisibleAll('[data-testid="user-input-step"], [data-testid="planner-response-text"]').length > 0;
+      const hasAnyVisibleMsg = hasAnyVisibleEl('[data-testid="user-input-step"], [data-testid="planner-response-text"]', document, true);
       const inputBox = findVisibleEl('[data-testid="agent-input-box"]') || document.querySelector('[data-testid="agent-input-box"]');
       const ancestor = inputBox && typeof inputBox.closest === 'function' ? inputBox.closest('[data-cascade-id]') : null;
       if (ancestor && isVisibleEl(ancestor)) {
@@ -1541,6 +1950,8 @@
         turnCostBubble: true,
         reviewAlertEnabled: true,
         reviewAlertSound: true,
+        cdpInjectionEnabled: true,
+        cdpAutoPatchShortcuts: true,
         skin: 'purple',
         anchor: { v: 2, hAnchor: 'right', hDist: 0, vAnchor: 'bottom', vDist: 0 },
         patCount: 0,
@@ -1593,6 +2004,9 @@
       bubbleFadeTimer: null,
       bubbleHovered: false,
       reviewBubbleTimer: null,
+      reviewConfirmRefreshTimer: null,
+      patSaveTimer: null,
+      patSaveDirty: false,
       turnSummary: null,
       activeReview: null,
       alertedReviewKeys: new Set(),
@@ -1630,15 +2044,17 @@
     }
 
     function armAudioIdle() {
+      if (hudDisposed) return;
       if (audioSuspendTimer) clearTimeout(audioSuspendTimer);
       audioSuspendTimer = setTimeout(() => {
         audioSuspendTimer = null;
+        if (hudDisposed) return;
         suspendAudioNow();
       }, AUDIO_IDLE_MS);
     }
 
     function getAudioCtx(createIfNeeded = true) {
-      if (!hud.prefs.soundEnabled) return null;
+      if (hudDisposed || !hud.prefs.soundEnabled) return null;
       if (!audioCtx && createIfNeeded) {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return null;
@@ -1666,7 +2082,7 @@
     }
 
     function decodeSoundKey(key, b64) {
-      if (!key || !b64) return Promise.resolve(null);
+      if (hudDisposed || !key || !b64) return Promise.resolve(null);
       if (decodedAudio[key]) return Promise.resolve(decodedAudio[key]);
       if (decodingAudio[key]) return decodingAudio[key];
       const ctx = getAudioCtx(true);
@@ -1678,8 +2094,12 @@
             ctx.decodeAudioData(
               rawBuf,
               (buf) => {
-                decodedAudio[key] = buf;
                 delete decodingAudio[key];
+                if (hudDisposed) {
+                  resolve(null);
+                  return;
+                }
+                decodedAudio[key] = buf;
                 resolve(buf);
               },
               () => {
@@ -1731,6 +2151,7 @@
     }
 
     function playOscFallback(kind) {
+      if (hudDisposed) return;
       const ctx = getAudioCtx(true);
       if (!ctx) return;
       try {
@@ -1783,6 +2204,7 @@
     }
 
     function playDecodedBuffer(buf, delaySec = 0) {
+      if (hudDisposed) return false;
       const ctx = getAudioCtx(true);
       if (!ctx || !buf) return false;
       const vol = Math.max(0, Math.min(1, Number(hud.prefs.volume) ?? 0.78));
@@ -1802,7 +2224,7 @@
     }
 
     function playKeyedSound(key, b64, delaySec = 0, fallbackKind = 'release') {
-      if (!hud.prefs.soundEnabled) return;
+      if (hudDisposed || !hud.prefs.soundEnabled) return;
       const vol = Math.max(0, Math.min(1, Number(hud.prefs.volume) ?? 0.78));
       if (vol <= 0.001) return;
       if (decodedAudio[key]) {
@@ -1811,6 +2233,7 @@
       }
       if (b64) {
         decodeSoundKey(key, b64).then((buf) => {
+          if (hudDisposed || !hud.prefs.soundEnabled) return;
           if (buf) playDecodedBuffer(buf, 0);
           else playOscFallback(fallbackKind);
         });
@@ -1957,13 +2380,26 @@
     }
 
     function savePrefsPatch(patch) {
-      hud.prefs = { ...hud.prefs, ...patch };
+      const hasExplicitPat = Boolean(patch && Object.prototype.hasOwnProperty.call(patch, 'patCount'));
+      const effectivePatch = (!hasExplicitPat && hud.patSaveDirty)
+        ? { ...patch, patCount: hud.prefs.patCount }
+        : patch;
+      if (hud.patSaveTimer) {
+        clearTimeout(hud.patSaveTimer);
+        hud.patSaveTimer = null;
+      }
+      hud.patSaveDirty = false;
+      hud.prefs = { ...hud.prefs, ...effectivePatch };
       applyPetPositionFromAnchor();
       updateStatsBar();
       updatePetWidget();
-      return ipcRenderer.invoke('neko-hud:save-prefs', patch).then((saved) => {
+      return invokeHud('neko-hud:save-prefs', effectivePatch).then((saved) => {
+        if (hudDisposed) return hud.prefs;
         if (saved && typeof saved === 'object') {
+          const keepLocalPat = hud.patSaveDirty;
+          const localPat = hud.prefs.patCount;
           hud.prefs = { ...hud.prefs, ...saved };
+          if (keepLocalPat) hud.prefs.patCount = localPat;
         }
         return hud.prefs;
       }).catch(() => hud.prefs);
@@ -2008,6 +2444,7 @@
     }
 
     function ensureStatsBar() {
+      if (hudDisposed) return;
       const created = mountStatsBarOnly();
       if (created || document.getElementById(IDS.stats)) {
         updateStatsBar();
@@ -2106,11 +2543,11 @@
     }
 
     function syncNativeOverlayState() {
-      const active = Boolean(hud.modalOpen || hud.dailyModalOpen || hud.isDraggingPet);
+      const active = !hudDisposed && Boolean(hud.modalOpen || hud.dailyModalOpen || hud.isDraggingPet);
       if (active === hud.overlayActiveSent) return;
       hud.overlayActiveSent = active;
       try {
-        ipcRenderer.invoke('neko-hud:set-overlay-active', active).catch(() => {});
+        invokeHud('neko-hud:set-overlay-active', active).catch(() => {});
       } catch {}
     }
 
@@ -2363,7 +2800,7 @@
       const sz = hud.prefs.size || 112;
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
-      const sideInfo = detectRightSidePane(vw, vh);
+      const sideInfo = (opts && opts.sideInfo) ? opts.sideInfo : detectRightSidePane(vw, vh);
       const allowOver = Boolean(opts && opts.allowOverSidePane);
       const maxLeft = allowOver
         ? Math.max(0, vw - sz)
@@ -2378,7 +2815,7 @@
       return { left: clampedL, top: clampedT };
     }
 
-    function applyPetPositionFromAnchor() {
+    function applyPetPositionFromAnchor(sideInfoArg) {
       const root = document.getElementById(IDS.petRoot);
       if (!root) return;
       const sz = Math.max(64, Math.min(200, Number(hud.prefs.size) || 112));
@@ -2390,10 +2827,10 @@
       root.style.opacity = String(Math.max(0.35, Math.min(1, Number(hud.prefs.opacity) ?? 1)));
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
-      const sideInfo = detectRightSidePane(vw, vh);
+      const sideInfo = sideInfoArg || detectRightSidePane(vw, vh);
       hud.lastSidePaneInset = sideInfo.inset;
       const pos = anchorToLeftTop(hud.prefs.anchor, sz, sideInfo);
-      setPetLeftTop(pos.left, pos.top);
+      setPetLeftTop(pos.left, pos.top, { sideInfo });
     }
 
     function isThinkingNow() {
@@ -2643,7 +3080,10 @@
       syncReviewAlertState();
       syncThinkingTransition();
       updatePetPoseDom();
-      setTimeout(() => {
+      if (hud.reviewConfirmRefreshTimer) clearTimeout(hud.reviewConfirmRefreshTimer);
+      hud.reviewConfirmRefreshTimer = setTimeout(() => {
+        hud.reviewConfirmRefreshTimer = null;
+        if (hudDisposed) return;
         refreshTelemetry(true);
       }, 450);
     }
@@ -2778,11 +3218,11 @@
       if (hud.turnEndTimer) clearTimeout(hud.turnEndTimer);
       hud.turnEndTimer = setTimeout(async () => {
         hud.turnEndTimer = null;
-        if (isThinkingNow()) return;
+        if (hudDisposed || isThinkingNow()) return;
         const stillOnSameConv = !targetConvId || detectActiveConvId() === targetConvId;
         try {
-          const data = await ipcRenderer.invoke('neko-hud:get-state', targetConvId, 'turn-end');
-          if (isThinkingNow()) return;
+          const data = await invokeHud('neko-hud:get-state', targetConvId, 'turn-end');
+          if (hudDisposed || isThinkingNow()) return;
           if (data && data.ok) {
             if (!targetConvId) data.conv = null;
             if (stillOnSameConv) {
@@ -2795,6 +3235,7 @@
             }
           }
         } catch {}
+        if (hudDisposed || isThinkingNow()) return;
 
         const { conv, groups, activeGrp, fiveH, weekly } = getQuotaMetrics();
         const matchedGrp = (base.groupKey && groups.find((g) => g.key === base.groupKey)) || activeGrp;
@@ -2826,7 +3267,7 @@
         const deltaTokens = Math.max(0, afterTotTok - (base.totalTokens || 0));
 
         if (targetConvId && (delta5h !== null || deltaWeek !== null || deltaTokens > 0)) {
-          ipcRenderer.invoke('neko-hud:record-turn-quota', {
+          invokeHud('neko-hud:record-turn-quota', {
             convId: targetConvId,
             delta5h,
             deltaWeek,
@@ -3121,6 +3562,18 @@
       }
     }
 
+    function schedulePatCountSave() {
+      if (hudDisposed) return;
+      hud.patSaveDirty = true;
+      if (hud.patSaveTimer) clearTimeout(hud.patSaveTimer);
+      hud.patSaveTimer = setTimeout(() => {
+        hud.patSaveTimer = null;
+        if (hudDisposed || !hud.patSaveDirty) return;
+        hud.patSaveDirty = false;
+        invokeHud('neko-hud:save-prefs', { patCount: hud.prefs.patCount }).catch(() => {});
+      }, 1000);
+    }
+
     function handleCharacterLeftClick(e) {
       const now = Date.now();
       if (now - hud.lastPokeAt <= 1600) {
@@ -3148,7 +3601,7 @@
 
       const nextPat = (hud.prefs.patCount || 0) + 1;
       hud.prefs.patCount = nextPat;
-      ipcRenderer.invoke('neko-hud:save-prefs', { patCount: nextPat }).catch(() => {});
+      schedulePatCountSave();
 
       const root = document.getElementById(IDS.petRoot);
       const rect = root ? root.getBoundingClientRect() : null;
@@ -3489,16 +3942,18 @@
     }
 
     async function loadDailyHeatmapData(forceRefresh = false) {
+      if (hudDisposed) return;
       const seq = ++hud.dailyHeatmapSeq;
       hud.dailyPanelLoading = true;
       if (hud.panelMode === 'daily') renderDailyHeatmapPanel();
       try {
-        const res = await ipcRenderer.invoke('neko-hud:get-daily-tokens', 140, Boolean(forceRefresh));
+        const res = await invokeHud('neko-hud:get-daily-tokens', 140, Boolean(forceRefresh));
+        if (hudDisposed) return;
         if (seq === hud.dailyHeatmapSeq && res && res.ok) {
           hud.dailyPanelData = res;
         }
       } catch {} finally {
-        if (seq === hud.dailyHeatmapSeq) {
+        if (!hudDisposed && seq === hud.dailyHeatmapSeq) {
           hud.dailyPanelLoading = false;
           if (hud.panelMode === 'daily') renderDailyHeatmapPanel();
         }
@@ -3688,7 +4143,7 @@
       const panel = root.querySelector('.gn-panel');
       if (!panel) return;
 
-      const curSize = hud.prefs.size || 112;
+      const curSize = Math.max(64, Math.min(200, Math.round(Number(hud.prefs.size) || 112)));
       const curBubbleScale = Math.max(0.65, Math.min(1.6, Number(hud.prefs.bubbleScale) || 1));
       const curBubblePct = Math.round(curBubbleScale * 100);
       const curBubbleFontScale = Math.max(0.75, Math.min(1.6, Number(hud.prefs.bubbleFontScale) || 1));
@@ -3717,6 +4172,15 @@
       const cf = hud.prefs.customFrames || {};
       const hasCustomFrame = Boolean(cf.idle || cf.eat || cf.xd || cf.grin || cf.wait);
       const curSkin = hud.prefs.skin === 'heterochromia' ? 'heterochromia' : 'purple';
+      const cdpEnabled = hud.prefs.cdpInjectionEnabled !== false;
+      const isCdpRuntime = RUNTIME_MODE === 'cdp';
+      const modeBadgeClass = isCdpRuntime ? 'is-cdp' : 'is-asar';
+      const modeBadgeText = isCdpRuntime ? '当前: CDP 动态注入' : '当前: ASAR 补丁';
+      const cdpHintText = cdpEnabled
+        ? (isCdpRuntime
+            ? '客户端更新后无需重跑 .bat，Sidecar 自动注入挂件（已装 ASAR 补丁时自动优先使用原生补丁）。关闭后当前 CDP 挂件将立即卸载，你随时可在侧边栏「猫猫观察台」顶部重新开启。'
+            : '客户端更新后无需重跑 .bat，Sidecar 将自动接管注入挂件（已装 ASAR 补丁时自动优先使用原生补丁）。')
+        : '关闭后仅依赖传统 app.asar 补丁；你随时可在此处或侧边栏「猫猫观察台」顶部重新开启。';
 
       panel.style.minHeight = '';
       panel.style.display = '';
@@ -3735,7 +4199,7 @@
 
         <div class="gn-set-row" style="border-top:0;padding-top:4px;">
           <div class="gn-set-label"><span>📏 挂件大小</span><span class="gn-mono" data-gn-val="size">${curSize}px</span></div>
-          <input type="range" class="gn-range" min="64" max="180" step="2" value="${curSize}" data-gn-range="size" />
+          <input type="range" class="gn-range" min="64" max="200" step="2" value="${curSize}" data-gn-range="size" />
         </div>
 
         <div class="gn-set-row">
@@ -3801,6 +4265,17 @@
             <button type="button" class="gn-chip ${hud.prefs.pinObserverToolbar ? 'is-active' : ''}" data-gn-pet="toggle-pin-toolbar" title="固定观察台图标到顶部栏">固定顶部栏图标</button>
             <button type="button" class="gn-chip ${(hud.prefs.openSidecarShortcut === 'middle-click' || hud.prefs.openSidecarShortcut === 'both') ? 'is-active' : ''}" data-gn-pet="toggle-middle-sidecar" title="鼠标中键点击猫娘快速打开/关闭侧边观察台">中键快捷打开</button>
           </div>
+        </div>
+
+        <div class="gn-set-row" data-gn-sec="injection-mode">
+          <div class="gn-set-label">
+            <span>🔌 主窗口注入模式</span>
+            <span class="gn-mode-badge ${modeBadgeClass}" data-gn-mode-badge="${RUNTIME_MODE}">${modeBadgeText}</span>
+          </div>
+          <div class="gn-chip-row">
+            <button type="button" class="gn-chip ${cdpEnabled ? 'is-active' : ''}" data-gn-pet="toggle-cdp-mode" aria-pressed="${cdpEnabled ? 'true' : 'false'}" title="开启后客户端更新无需重跑 .bat，由 Sidecar 自动注入挂件">⚡ CDP 免补丁动态注入</button>
+          </div>
+          <div class="gn-mode-note ${cdpEnabled ? '' : 'is-warn'}" data-gn-cdp-hint="1">${cdpHintText}</div>
         </div>
 
         <div class="gn-set-row">
@@ -4331,22 +4806,32 @@
       }
 
       async function clickObserverSubmenuItem(item, parentTrigger, openedViaPointer) {
-        if (!item || !item.isConnected) return false;
+        if (hudDisposed || !item || !item.isConnected) return false;
         try { item.click(); } catch {}
         await waitMs(220);
+        if (hudDisposed) {
+          dismissOpenMenu(parentTrigger, openedViaPointer);
+          return false;
+        }
         if (findVisibleObserverIframe()) return true;
         if (item.isConnected && isElementVisible(item)) {
           dispatchPointerClick(item);
           try { item.click(); } catch {}
           await waitMs(220);
+          if (hudDisposed) {
+            dismissOpenMenu(parentTrigger, openedViaPointer);
+            return false;
+          }
           if (findVisibleObserverIframe()) return true;
         }
         dismissOpenMenu(parentTrigger, openedViaPointer);
         await waitMs(40);
+        if (hudDisposed) return false;
         return Boolean(findVisibleObserverIframe());
       }
 
       async function tryOpenViaExactPluginsMenus(seq) {
+        if (hudDisposed) return false;
         const alreadyVisibleItem = findPluginsSubmenuObserverItem();
         if (alreadyVisibleItem) {
           return clickObserverSubmenuItem(alreadyVisibleItem, null, false);
@@ -4355,11 +4840,11 @@
         const moreBtns = Array.from(document.querySelectorAll('[data-testid="titlebar-more-actions"]'))
           .filter((el) => !isInsideOwnHud(el) && isElementVisible(el));
         for (const moreBtn of moreBtns) {
-          if (seq !== sidecarToggleSeq) return false;
+          if (hudDisposed || seq !== sidecarToggleSeq) return false;
           let openedViaPointer = false;
           try { moreBtn.click(); } catch {}
           await waitMs(70);
-          if (seq !== sidecarToggleSeq) {
+          if (hudDisposed || seq !== sidecarToggleSeq) {
             dismissOpenMenu(moreBtn, false);
             return false;
           }
@@ -4369,7 +4854,7 @@
               openedViaPointer = true;
               dispatchPointerClick(moreBtn);
               await waitMs(85);
-              if (seq !== sidecarToggleSeq) {
+              if (hudDisposed || seq !== sidecarToggleSeq) {
                 dismissOpenMenu(moreBtn, true);
                 return false;
               }
@@ -4379,7 +4864,7 @@
           if (subTrigger && isElementVisible(subTrigger)) {
             dispatchHover(subTrigger);
             await waitMs(90);
-            if (seq !== sidecarToggleSeq) {
+            if (hudDisposed || seq !== sidecarToggleSeq) {
               dismissOpenMenu(moreBtn, openedViaPointer);
               return false;
             }
@@ -4387,7 +4872,7 @@
             if (!item) {
               try { subTrigger.click(); } catch {}
               await waitMs(90);
-              if (seq !== sidecarToggleSeq) {
+              if (hudDisposed || seq !== sidecarToggleSeq) {
                 dismissOpenMenu(moreBtn, openedViaPointer);
                 return false;
               }
@@ -4396,7 +4881,7 @@
             if (!item) {
               dispatchPointerClick(subTrigger);
               await waitMs(90);
-              if (seq !== sidecarToggleSeq) {
+              if (hudDisposed || seq !== sidecarToggleSeq) {
                 dismissOpenMenu(moreBtn, openedViaPointer);
                 return false;
               }
@@ -4404,6 +4889,7 @@
             }
             if (item) {
               const ok = await clickObserverSubmenuItem(item, moreBtn, openedViaPointer);
+              if (hudDisposed) return false;
               if (ok) return true;
               continue;
             }
@@ -4416,7 +4902,7 @@
           document.querySelectorAll('[data-testid="new-tab-card-extensions"], [data-testid="overview-panel-row-plugins"]')
         ).filter((el) => !isInsideOwnHud(el) && isElementVisible(el));
         for (const trig of directTriggers) {
-          if (seq !== sidecarToggleSeq) return false;
+          if (hudDisposed || seq !== sidecarToggleSeq) return false;
           const isOverviewRow = trig.getAttribute('data-testid') === 'overview-panel-row-plugins';
           let openedViaPointer = false;
           if (isOverviewRow) {
@@ -4426,7 +4912,7 @@
             try { trig.click(); } catch {}
             await waitMs(75);
           }
-          if (seq !== sidecarToggleSeq) {
+          if (hudDisposed || seq !== sidecarToggleSeq) {
             dismissOpenMenu(trig, false);
             return false;
           }
@@ -4436,7 +4922,7 @@
             dispatchPointerClick(trig);
             try { trig.click(); } catch {}
             await waitMs(90);
-            if (seq !== sidecarToggleSeq) {
+            if (hudDisposed || seq !== sidecarToggleSeq) {
               dismissOpenMenu(trig, true);
               return false;
             }
@@ -4444,6 +4930,7 @@
           }
           if (item) {
             const ok = await clickObserverSubmenuItem(item, trig, openedViaPointer);
+            if (hudDisposed) return false;
             if (ok) return true;
             continue;
           }
@@ -4455,6 +4942,7 @@
       }
 
       async function openSidecarObserverPanel() {
+        if (hudDisposed) return;
         const seq = ++sidecarToggleSeq;
         if (hud.panelMode) {
           hud.panelMode = '';
@@ -4467,7 +4955,7 @@
           if (pinnedBtn && pinnedBtn.getAttribute('aria-pressed') === 'true') {
             try { pinnedBtn.click(); } catch {}
             await waitMs(120);
-            if (seq !== sidecarToggleSeq || !findVisibleObserverIframe()) return;
+            if (hudDisposed || seq !== sidecarToggleSeq || !findVisibleObserverIframe()) return;
           }
           const closeBtn = findObserverTabCloseButton();
           if (closeBtn) {
@@ -4486,26 +4974,27 @@
         if (pinnedBtn) {
           try { pinnedBtn.click(); } catch {}
           await waitMs(160);
-          if (seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
+          if (hudDisposed || seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
         }
 
         const tabEl = findObserverTabControl();
         if (tabEl) {
           try { tabEl.click(); } catch {}
           await waitMs(160);
-          if (seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
+          if (hudDisposed || seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
         }
 
         const pillEl = findRenderedSidecarChatPill();
         if (pillEl) {
           try { pillEl.click(); } catch {}
           await waitMs(180);
-          if (seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
+          if (hudDisposed || seq !== sidecarToggleSeq || findVisibleObserverIframe()) return;
         }
 
         const openedFromMenu = await tryOpenViaExactPluginsMenus(seq);
-        if (seq !== sidecarToggleSeq || openedFromMenu || findVisibleObserverIframe()) return;
+        if (hudDisposed || seq !== sidecarToggleSeq || openedFromMenu || findVisibleObserverIframe()) return;
 
+        if (hudDisposed) return;
         try { openObserverModal(); } catch {}
       }
 
@@ -4665,6 +5154,10 @@
             const curOn = hud.prefs.openSidecarShortcut === 'middle-click' || hud.prefs.openSidecarShortcut === 'both';
             savePrefsPatch({ openSidecarShortcut: curOn ? 'off' : 'middle-click' });
             renderSettingsPanel();
+          } else if (act === 'toggle-cdp-mode') {
+            const nextCdp = hud.prefs.cdpInjectionEnabled === false;
+            savePrefsPatch({ cdpInjectionEnabled: nextCdp });
+            renderSettingsPanel();
           } else if (act === 'open-daily-tokens') {
             hud.panelMode = 'daily';
             hud.dailySelectedDate = '';
@@ -4681,7 +5174,7 @@
           } else if (act === 'add-dialogue') {
             addCustomDialogueFromInput();
           } else if (act === 'reset-frames') {
-            ipcRenderer.invoke('neko-hud:reset-frames', '').then((res) => {
+            invokeHud('neko-hud:reset-frames', '').then((res) => {
               if (res && res.ok) {
                 if (res.prefs) hud.prefs = { ...hud.prefs, ...res.prefs };
                 if (res.defaultFrames) hud.defaultFrames = res.defaultFrames;
@@ -4715,7 +5208,7 @@
               playPokeReleaseSound(false);
             }
           } else if (act === 'reset-audio-all') {
-            ipcRenderer.invoke('neko-hud:reset-audio', '').then((res) => {
+            invokeHud('neko-hud:reset-audio', '').then((res) => {
               if (res && res.ok) {
                 if (res.prefs) hud.prefs = { ...hud.prefs, ...res.prefs };
                 if (res.customSounds) hud.customSounds = res.customSounds;
@@ -4734,14 +5227,12 @@
               hud.lastSidePaneInset = 0;
             }
             savePrefsPatch({ avoidSidePane: nextAvoid });
-            applyPetPositionFromAnchor();
             renderSettingsPanel();
             if (nextAvoid && typeof hud.refreshNativeSidePane === 'function') {
               hud.refreshNativeSidePane(true);
             }
           } else if (act === 'toggle-avoid-scrollbar') {
             savePrefsPatch({ avoidScrollbar: !hud.prefs.avoidScrollbar });
-            applyPetPositionFromAnchor();
             renderSettingsPanel();
           } else if (act === 'toggle-statsbar') {
             savePrefsPatch({ showStatsBar: hud.prefs.showStatsBar === false });
@@ -4851,7 +5342,7 @@
         if (pickFrameEl) {
           e.stopPropagation();
           const fKey = pickFrameEl.getAttribute('data-gn-pick-frame');
-          ipcRenderer.invoke('neko-hud:pick-frame', fKey).then((res) => {
+          invokeHud('neko-hud:pick-frame', fKey).then((res) => {
             if (res && res.ok) {
               if (res.prefs) hud.prefs = { ...hud.prefs, ...res.prefs };
               if (res.frameKey && res.dataUrl) {
@@ -4897,7 +5388,7 @@
         if (pickAudioEl) {
           e.stopPropagation();
           const slot = pickAudioEl.getAttribute('data-gn-pick-audio') || 'release';
-          ipcRenderer.invoke('neko-hud:pick-audio', slot).then((res) => {
+          invokeHud('neko-hud:pick-audio', slot).then((res) => {
             if (res && res.ok) {
               if (res.prefs) hud.prefs = { ...hud.prefs, ...res.prefs };
               if (res.customSounds) hud.customSounds = res.customSounds;
@@ -4932,7 +5423,7 @@
         if (resetAudioEl) {
           e.stopPropagation();
           const slot = resetAudioEl.getAttribute('data-gn-reset-audio') || 'release';
-          ipcRenderer.invoke('neko-hud:reset-audio', slot).then((res) => {
+          invokeHud('neko-hud:reset-audio', slot).then((res) => {
             if (res && res.ok) {
               if (res.prefs) hud.prefs = { ...hud.prefs, ...res.prefs };
               if (res.customSounds) hud.customSounds = res.customSounds;
@@ -4953,7 +5444,7 @@
         if (forgetAccEl) {
           e.stopPropagation();
           const email = forgetAccEl.getAttribute('data-gn-forget-account') || '';
-          ipcRenderer.invoke('neko-hud:forget-account', email).then((res) => {
+          invokeHud('neko-hud:forget-account', email).then((res) => {
             if (res && res.ok && hud.state) {
               hud.state.accountQuotas = Array.isArray(res.accountQuotas) ? res.accountQuotas : [];
               renderCardPanel();
@@ -5085,6 +5576,7 @@
 
     // ---- Component B: In-Window Context Observer Modal ----
     function ensureObserverModal() {
+      if (hudDisposed) return null;
       let modal = document.getElementById(IDS.modal);
       if (modal || !document.body) return modal;
       modal = document.createElement('div');
@@ -5125,7 +5617,7 @@
         if (forgetModalAccEl) {
           e.stopPropagation();
           const email = forgetModalAccEl.getAttribute('data-gn-forget-account') || '';
-          ipcRenderer.invoke('neko-hud:forget-account', email).then((res) => {
+          invokeHud('neko-hud:forget-account', email).then((res) => {
             if (res && res.ok && hud.state) {
               hud.state.accountQuotas = Array.isArray(res.accountQuotas) ? res.accountQuotas : [];
               renderObserverModal();
@@ -5154,6 +5646,7 @@
     }
 
     async function loadObserverBreakdown(convId) {
+      if (hudDisposed) return;
       if (!convId) {
         hud.modalBreakdown = null;
         renderObserverModal();
@@ -5162,15 +5655,18 @@
       hud.modalBreakdown = null;
       renderObserverModal();
       try {
-        const bd = await ipcRenderer.invoke('neko-hud:get-breakdown', convId);
+        const bd = await invokeHud('neko-hud:get-breakdown', convId);
+        if (hudDisposed) return;
         if (hud.modalConvId === convId) {
           hud.modalBreakdown = bd;
         }
       } catch {}
+      if (hudDisposed) return;
       renderObserverModal();
     }
 
     async function openObserverModal() {
+      if (hudDisposed) return;
       if (hud.dailyModalOpen) closeDailyTokensModal();
       const modal = ensureObserverModal();
       if (!modal) return;
@@ -5184,11 +5680,13 @@
       renderObserverModal();
       try {
         const [list] = await Promise.all([
-          ipcRenderer.invoke('neko-hud:list-conversations').catch(() => []),
+          invokeHud('neko-hud:list-conversations').catch(() => []),
           refreshTelemetry(true)
         ]);
+        if (hudDisposed) return;
         hud.modalConvList = Array.isArray(list) ? list : [];
       } catch {}
+      if (hudDisposed) return;
       const latestId = detectActiveConvId();
       if (!hud.modalConvId || hud.modalConvId === latestId) {
         hud.modalConvId = latestId;
@@ -5450,6 +5948,7 @@
 
     // ---- Component C: Daily Token Usage Modal ----
     function ensureDailyTokensModal() {
+      if (hudDisposed) return null;
       let modal = document.getElementById(IDS.dailyModal);
       if (modal || !document.body) return modal;
       modal = document.createElement('div');
@@ -5496,17 +5995,19 @@
     }
 
     async function loadDailyTokensData(forceRefresh = false) {
+      if (hudDisposed) return;
       const reqDays = hud.dailyDays || 14;
       const seq = ++hud.dailyModalSeq;
       hud.dailyLoading = true;
       renderDailyTokensModal();
       try {
-        const res = await ipcRenderer.invoke('neko-hud:get-daily-tokens', reqDays, Boolean(forceRefresh));
+        const res = await invokeHud('neko-hud:get-daily-tokens', reqDays, Boolean(forceRefresh));
+        if (hudDisposed) return;
         if (seq === hud.dailyModalSeq && hud.dailyDays === reqDays && res && res.ok) {
           hud.dailyData = res;
         }
       } catch {} finally {
-        if (seq === hud.dailyModalSeq) {
+        if (!hudDisposed && seq === hud.dailyModalSeq) {
           hud.dailyLoading = false;
           renderDailyTokensModal();
         }
@@ -5514,6 +6015,7 @@
     }
 
     async function openDailyTokensModal() {
+      if (hudDisposed) return;
       if (hud.modalOpen) closeObserverModal();
       const modal = ensureDailyTokensModal();
       if (!modal) return;
@@ -5642,14 +6144,16 @@
     // ---- Telemetry Loop ----
     let refreshInFlight = false;
     async function refreshTelemetry(force = false) {
+      if (hudDisposed) return;
       syncActiveConversation();
-      if (refreshInFlight && !force) return;
+      const isPriority = Boolean(force && force !== 'busy');
+      if (refreshInFlight && !isPriority) return;
       refreshInFlight = true;
       const reqConvId = detectActiveConvId();
       const reqSeq = hud.refreshSeq;
       try {
-        const data = await ipcRenderer.invoke('neko-hud:get-state', reqConvId, force);
-        if (reqSeq !== hud.refreshSeq || detectActiveConvId() !== reqConvId) {
+        const data = await invokeHud('neko-hud:get-state', reqConvId, force);
+        if (hudDisposed || reqSeq !== hud.refreshSeq || detectActiveConvId() !== reqConvId) {
           return;
         }
         if (data && data.ok) {
@@ -5661,6 +6165,16 @@
             data.conv = null;
           }
           hud.state = data;
+          if (data.hudCdp && typeof data.hudCdp === 'object') {
+            const nextCdpEnabled = Boolean(data.hudCdp.cdpEnabled);
+            const nextAutoPatch = Boolean(data.hudCdp.autoPatchShortcuts);
+            const cdpFlagChanged = nextCdpEnabled !== (hud.prefs.cdpInjectionEnabled !== false);
+            hud.prefs.cdpInjectionEnabled = nextCdpEnabled;
+            hud.prefs.cdpAutoPatchShortcuts = nextAutoPatch;
+            if (cdpFlagChanged && hud.panelMode === 'settings') {
+              renderSettingsPanel();
+            }
+          }
           ensureStatsBar();
           updatePetWidget();
           if (hud.modalOpen) renderObserverModal();
@@ -5670,9 +6184,128 @@
       }
     }
 
+    function disposeHud() {
+      if (hudDisposed) return;
+      hudDisposed = true;
+      try { hudAbort.abort(); } catch {}
+
+      if (domMutationObs) {
+        try { domMutationObs.disconnect(); } catch {}
+        domMutationObs = null;
+      }
+      if (domObsThrottleTimer) {
+        clearTimeout(domObsThrottleTimer);
+        domObsThrottleTimer = null;
+      }
+      if (domObsRafId && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(domObsRafId); } catch {}
+        domObsRafId = 0;
+      }
+      domObsRafScheduled = false;
+      if (hud.chatPaneResizeObs) {
+        try { hud.chatPaneResizeObs.disconnect(); } catch {}
+        hud.chatPaneResizeObs = null;
+        hud.chatPaneObservedEl = null;
+      }
+      if (hud.pollTimer) {
+        clearInterval(hud.pollTimer);
+        hud.pollTimer = null;
+      }
+      if (audioSuspendTimer) {
+        clearTimeout(audioSuspendTimer);
+        audioSuspendTimer = null;
+      }
+      if (windowResizeTimer) {
+        clearTimeout(windowResizeTimer);
+        windowResizeTimer = null;
+      }
+      for (const tid of navSyncTimers) {
+        clearTimeout(tid);
+      }
+      navSyncTimers.clear();
+      for (const timerKey of [
+        'reviewBubbleTimer',
+        'reviewConfirmRefreshTimer',
+        'patSaveTimer',
+        'pokeBubbleTimer',
+        'turnBubbleTimer',
+        'bubbleFadeTimer',
+        'turnEndTimer',
+        'celebrateTimer',
+        'pokeTimer',
+        'settingsNoticeTimer',
+        'sidePaneIpcTimer',
+        'sidePaneResizeTimer'
+      ]) {
+        if (hud[timerKey]) {
+          clearTimeout(hud[timerKey]);
+          hud[timerKey] = null;
+        }
+      }
+
+      hud.patSaveDirty = false;
+      if (hud.overlayActiveSent) {
+        hud.modalOpen = false;
+        hud.dailyModalOpen = false;
+        hud.isDraggingPet = false;
+        hud.overlayActiveSent = false;
+        try {
+          invokeHud('neko-hud:set-overlay-active', false).catch(() => {});
+        } catch {}
+      }
+
+      if (audioCtx) {
+        const ctxToClose = audioCtx;
+        audioCtx = null;
+        try {
+          if (ctxToClose.state !== 'closed' && typeof ctxToClose.close === 'function') {
+            Promise.resolve(ctxToClose.close()).catch(() => {});
+          }
+        } catch {}
+      }
+
+      for (const id of [IDS.style, IDS.stats, IDS.petRoot, IDS.modal, IDS.dailyModal]) {
+        try {
+          const el = document.getElementById(id);
+          if (el) el.remove();
+        } catch {}
+      }
+      try {
+        document.querySelectorAll('.gn-particle, input[data-gn-file-picker="1"]').forEach((el) => {
+          try { el.remove(); } catch {}
+        });
+      } catch {}
+
+      if (RUNTIME_MODE === 'cdp') {
+        if (getDocHudMode() === 'cdp') {
+          setDocHudMode('');
+        }
+        try {
+          if (window.__GEMINI_NEKO_HUD_DISPOSE__ === disposeHud) {
+            delete window.__GEMINI_NEKO_HUD_DISPOSE__;
+          }
+        } catch {}
+        try {
+          if (window.__GEMINI_NEKO_CDP_SIG__ === CDP_INSTANCE_SIG) {
+            delete window.__GEMINI_NEKO_CDP_SIG__;
+          }
+        } catch {}
+      }
+    }
+
+    if (RUNTIME_MODE === 'cdp') {
+      window.__GEMINI_NEKO_HUD_DISPOSE__ = disposeHud;
+      try {
+        document.addEventListener('gemini-neko-hud-dispose-cdp', () => {
+          disposeHud();
+        }, { signal: hudAbort.signal });
+      } catch {}
+    }
+
     async function bootHud() {
       try {
-        const boot = await ipcRenderer.invoke('neko-hud:get-boot');
+        const boot = await invokeHud('neko-hud:get-boot');
+        if (hudDisposed) return;
         if (boot && boot.prefs) hud.prefs = { ...hud.prefs, ...boot.prefs };
         if (boot && boot.frames) hud.frames = boot.frames;
         if (boot && boot.defaultFrames) hud.defaultFrames = boot.defaultFrames;
@@ -5686,8 +6319,17 @@
         }
       } catch {}
 
+      if (hudDisposed) return;
+
       const startDom = () => {
-        if (!document.body) return;
+        if (hudDisposed || !document.body) return;
+        if (RUNTIME_MODE === 'asar' && getDocHudMode() === 'cdp') {
+          try {
+            document.dispatchEvent(new CustomEvent('gemini-neko-hud-dispose-cdp'));
+          } catch {}
+        }
+        setDocHudMode(RUNTIME_MODE);
+
         syncActiveConversation();
         injectStyles();
         ensureStatsBar();
@@ -5697,10 +6339,10 @@
         // IME composition tracking + lazy audio unlock
         document.addEventListener('compositionstart', () => {
           hud.composing = true;
-        }, true);
+        }, { capture: true, signal: hudAbort.signal });
         document.addEventListener('compositionend', () => {
           hud.composing = false;
-        }, true);
+        }, { capture: true, signal: hudAbort.signal });
 
         const audioUnlock = (ev) => {
           if (hud.composing || (ev && (ev.isComposing === true || ev.keyCode === 229))) return;
@@ -5709,25 +6351,25 @@
           document.removeEventListener('pointerdown', audioUnlock, true);
           document.removeEventListener('keydown', audioUnlock, true);
         };
-        document.addEventListener('pointerdown', audioUnlock, true);
-        document.addEventListener('keydown', audioUnlock, true);
+        document.addEventListener('pointerdown', audioUnlock, { capture: true, signal: hudAbort.signal });
+        document.addEventListener('keydown', audioUnlock, { capture: true, signal: hudAbort.signal });
         document.addEventListener('visibilitychange', () => {
           if (document.hidden) suspendAudioNow();
           else refreshTelemetry(false);
-        });
+        }, { signal: hudAbort.signal });
 
         let sidePaneIpcInFlight = false;
         const queryNativeSidePaneBounds = (force) => {
-          if (hud.prefs.avoidSidePane === false) return;
+          if (hudDisposed || RUNTIME_MODE === 'cdp' || hud.prefs.avoidSidePane === false) return;
           const now = Date.now();
           if (sidePaneIpcInFlight) return;
           if (!force && (now - (hud.sidePaneLastIpcAt || 0)) < 160) return;
           sidePaneIpcInFlight = true;
           hud.sidePaneLastIpcAt = now;
           try {
-            ipcRenderer.invoke('neko-hud:get-side-pane-bounds').then((res) => {
+            invokeHud('neko-hud:get-side-pane-bounds').then((res) => {
               sidePaneIpcInFlight = false;
-              if (!res || typeof res !== 'object') return;
+              if (hudDisposed || !res || typeof res !== 'object') return;
               const prev = hud.nativeSidePane || {};
               const nextActive = Boolean(res.active);
               const nextLeft = Number(res.left) || 0;
@@ -5752,7 +6394,7 @@
         hud.refreshNativeSidePane = queryNativeSidePaneBounds;
 
         const scheduleNativeSidePaneQuery = (delayMs = 160) => {
-          if (hud.sidePaneIpcTimer) return;
+          if (hudDisposed || RUNTIME_MODE === 'cdp' || hud.sidePaneIpcTimer) return;
           hud.sidePaneIpcTimer = setTimeout(() => {
             hud.sidePaneIpcTimer = null;
             queryNativeSidePaneBounds(false);
@@ -5760,7 +6402,7 @@
         };
 
         const syncSidePanePosition = (isContinuousResize) => {
-          if (hud.isDraggingPet) return;
+          if (hudDisposed || hud.isDraggingPet) return;
           const vw = Math.max(200, window.innerWidth || 1280);
           const vh = Math.max(200, window.innerHeight || 800);
           const side = detectRightSidePane(vw, vh);
@@ -5776,12 +6418,12 @@
                 if (el) el.classList.remove('is-resizing');
               }, 120);
             }
-            applyPetPositionFromAnchor();
+            applyPetPositionFromAnchor(side);
           }
         };
 
         const ensureChatPaneResizeObserver = () => {
-          if (typeof ResizeObserver !== 'function') return;
+          if (hudDisposed || typeof ResizeObserver !== 'function') return;
           let target = null;
           try {
             const inputBox = findVisibleEl('[data-testid="agent-input-box"]');
@@ -5808,6 +6450,7 @@
           }
           try {
             const ro = new ResizeObserver(() => {
+              if (hudDisposed) return;
               syncSidePanePosition(true);
               scheduleNativeSidePaneQuery(160);
             });
@@ -5817,26 +6460,48 @@
           } catch {}
         };
 
-        let rafScheduled = false;
-        const obs = new MutationObserver(() => {
-          if (rafScheduled) return;
-          rafScheduled = true;
-          requestAnimationFrame(() => {
-            rafScheduled = false;
-            syncActiveConversation();
-            if (mountStatsBarOnly()) updateStatsBar();
-            if (hud.prefs.enabled !== false && !document.getElementById(IDS.petRoot)) {
-              mountPetWidget();
-            }
-            ensureChatPaneResizeObserver();
-            syncSidePanePosition(false);
-            scheduleNativeSidePaneQuery(160);
-            syncReviewAlertState();
-            syncThinkingTransition();
-            updatePetPoseDom();
+        const DOM_MUTATION_THROTTLE_MS = 150;
+        const runDomMutationWork = () => {
+          domObsLastRunAt = Date.now();
+          if (hudDisposed) return;
+          syncActiveConversation();
+          if (mountStatsBarOnly()) updateStatsBar();
+          if (hud.prefs.enabled !== false && !document.getElementById(IDS.petRoot)) {
+            mountPetWidget();
+          }
+          ensureChatPaneResizeObserver();
+          syncSidePanePosition(false);
+          scheduleNativeSidePaneQuery(160);
+          syncReviewAlertState();
+          syncThinkingTransition();
+          updatePetPoseDom();
+        };
+        const scheduleDomMutationRaf = () => {
+          if (hudDisposed || domObsRafScheduled) return;
+          domObsRafScheduled = true;
+          domObsRafId = requestAnimationFrame(() => {
+            domObsRafId = 0;
+            domObsRafScheduled = false;
+            if (!hudDisposed) runDomMutationWork();
           });
+        };
+        domMutationObs = new MutationObserver(() => {
+          if (hudDisposed || domObsRafScheduled) return;
+          const elapsed = Date.now() - domObsLastRunAt;
+          if (elapsed >= DOM_MUTATION_THROTTLE_MS) {
+            if (domObsThrottleTimer) {
+              clearTimeout(domObsThrottleTimer);
+              domObsThrottleTimer = null;
+            }
+            scheduleDomMutationRaf();
+          } else if (!domObsThrottleTimer) {
+            domObsThrottleTimer = setTimeout(() => {
+              domObsThrottleTimer = null;
+              scheduleDomMutationRaf();
+            }, Math.max(16, DOM_MUTATION_THROTTLE_MS - elapsed));
+          }
         });
-        obs.observe(document.body, {
+        domMutationObs.observe(document.body, {
           childList: true,
           subtree: true,
           attributes: true,
@@ -5847,34 +6512,42 @@
         queryNativeSidePaneBounds(true);
 
         const scheduleNavSync = () => {
+          if (hudDisposed) return;
           syncActiveConversation();
-          setTimeout(syncActiveConversation, 25);
-          setTimeout(syncActiveConversation, 110);
-          setTimeout(syncActiveConversation, 260);
+          for (const delay of [25, 110, 260]) {
+            const tid = setTimeout(() => {
+              navSyncTimers.delete(tid);
+              if (!hudDisposed) syncActiveConversation();
+            }, delay);
+            navSyncTimers.add(tid);
+          }
         };
 
-        window.addEventListener('popstate', scheduleNavSync);
-        window.addEventListener('hashchange', scheduleNavSync);
+        window.addEventListener('popstate', scheduleNavSync, { signal: hudAbort.signal });
+        window.addEventListener('hashchange', scheduleNavSync, { signal: hudAbort.signal });
         window.addEventListener('beforeunload', () => {
           hud.modalOpen = false;
           hud.dailyModalOpen = false;
           hud.isDraggingPet = false;
           syncNativeOverlayState();
-        });
+        }, { signal: hudAbort.signal });
 
-        let resizeTimer = null;
         window.addEventListener('resize', () => {
-          if (resizeTimer) clearTimeout(resizeTimer);
-          resizeTimer = setTimeout(() => {
-            resizeTimer = null;
+          if (hudDisposed) return;
+          if (windowResizeTimer) clearTimeout(windowResizeTimer);
+          windowResizeTimer = setTimeout(() => {
+            windowResizeTimer = null;
+            if (hudDisposed) return;
             requestAnimationFrame(() => {
+              if (hudDisposed) return;
               applyPetPositionFromAnchor();
               scheduleNativeSidePaneQuery(60);
             });
           }, 90);
-        });
+        }, { signal: hudAbort.signal });
 
         document.addEventListener('click', (e) => {
+          if (hudDisposed) return;
           const petRoot = document.getElementById(IDS.petRoot);
           const modalEl = document.getElementById(IDS.modal);
           const dailyModalEl = document.getElementById(IDS.dailyModal);
@@ -5893,9 +6566,10 @@
               scheduleNavSync();
             }
           }
-        }, true);
+        }, { capture: true, signal: hudAbort.signal });
 
         document.addEventListener('keydown', (e) => {
+          if (hudDisposed) return;
           if (e.target && e.target.id === 'gn-custom-dialogue-input') return;
           if (e.key === 'Escape') {
             if (hud.dailyModalOpen) {
@@ -5924,10 +6598,11 @@
           if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'O' || e.key === 'o')) {
             scheduleNavSync();
           }
-        }, true);
+        }, { capture: true, signal: hudAbort.signal });
 
         let pollTick = 0;
         hud.pollTimer = setInterval(() => {
+          if (hudDisposed) return;
           pollTick += 1;
           const switched = syncActiveConversation();
           if (mountStatsBarOnly()) updateStatsBar();
@@ -5940,13 +6615,13 @@
           updatePetPoseDom();
           if (!switched && pollTick % 6 === 0) {
             const busy = isThinkingNow() || Boolean(hud.activeReview);
-            refreshTelemetry(busy);
+            refreshTelemetry(busy ? 'busy' : false);
           }
         }, 250);
       };
 
       if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', startDom, { once: true });
+        document.addEventListener('DOMContentLoaded', startDom, { once: true, signal: hudAbort.signal });
       } else {
         startDom();
       }

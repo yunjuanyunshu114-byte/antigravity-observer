@@ -1,11 +1,14 @@
 'use strict';
 
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { fileURLToPath, pathToFileURL } = require('node:url');
+const { HudHostBridge } = require('./hud_host_bridge.cjs');
+const { CdpHudInjector } = require('./cdp_injector.cjs');
 
 const BIND_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8091;
@@ -21,10 +24,15 @@ const CHILD_CONV_RE = /\bconversation(?:Id|_id)?["'\s:=]+([0-9a-f]{8}-[0-9a-f]{4
 const GIT_COMMIT_OUT_RE = /\[[\w./-]+(?:\s+\([^)]+\))?\s+([0-9a-f]{7,12})\]/g;
 
 const FALLBACK_PRELOAD_JS = `(function() {
-  const params = new URLSearchParams(window.location.search);
+  if (window.sidecar && typeof window.sidecar.fetch === 'function') return;
+  const injected = (typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' && window.__ANTIGRAVITY_SIDECAR_CONFIG__) || {};
+  const rawSearch = (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__)
+    ? (window.__ANTIGRAVITY_SIDECAR_SEARCH__.startsWith('?') ? window.__ANTIGRAVITY_SIDECAR_SEARCH__ : '?' + window.__ANTIGRAVITY_SIDECAR_SEARCH__)
+    : window.location.search;
+  const params = new URLSearchParams(rawSearch);
   const boot = window.__SIDECAR_BOOT__ || {};
-  const token = params.get('token') || boot.token || '';
-  const conversationId = params.get('conversationId') || boot.conversationId || '';
+  const token = (typeof injected.token === 'string' && injected.token) || params.get('token') || boot.token || '';
+  const conversationId = (typeof injected.conversationId === 'string' && injected.conversationId) || params.get('conversationId') || boot.conversationId || '';
   let currentWorkspaceUris = [];
   let hasInitialWorkspace = false;
   const workspaceListeners = new Set();
@@ -3275,14 +3283,70 @@ function summarizeQuotaForDiagnostics(quota) {
     .join('; ');
 }
 
+function safeCompareTokens(candidate, expected) {
+  if (typeof candidate !== 'string' || typeof expected !== 'string') return false;
+  const a = candidate.trim();
+  const b = expected.trim();
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackHostHeader(hostHeader) {
+  if (hostHeader === undefined || hostHeader === '') return true;
+  return /^(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d{1,5})?$/i.test(String(hostHeader).trim());
+}
+
+const ALLOWED_CORS_PROTOCOLS = new Set([
+  'vscode-file:',
+  'vscode-webview:',
+  'antigravity:',
+  'plugin:',
+  'sidecar:',
+  'file:'
+]);
+
+function isAllowedCorsOrigin(originHeader, { allowNullOrigin = false } = {}) {
+  if (originHeader === undefined) return true;
+  const raw = String(originHeader).trim();
+  if (!raw) return false;
+  if (raw.toLowerCase() === 'null') {
+    return Boolean(allowNullOrigin);
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (ALLOWED_CORS_PROTOCOLS.has(proto)) return true;
+  if (proto === 'http:' || proto === 'https:') {
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  }
+  return false;
+}
+
 function rewriteUiHtmlLinks(html, token, conversationId) {
-  const bootScript = `<script>window.__SIDECAR_BOOT__=${JSON.stringify({
+  const safeJson = JSON.stringify({
     token: token || '',
     conversationId: conversationId || ''
-  })};</script>`;
-  let out = html.includes('</head>')
-    ? html.replace('</head>', `${bootScript}</head>`)
-    : bootScript + html;
+  })
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const bootScript = `<script>window.__SIDECAR_BOOT__=${safeJson};</script>`;
+  const preloadTagRe = /<script\b[^>]*\bsrc=(["'])\/preload\.js\1[^>]*><\/script>/i;
+  let out;
+  if (preloadTagRe.test(html)) {
+    out = html.replace(preloadTagRe, (m) => `${bootScript}\n  ${m}`);
+  } else if (html.includes('</head>')) {
+    out = html.replace('</head>', `${bootScript}</head>`);
+  } else {
+    out = bootScript + html;
+  }
 
   if (!token && !conversationId) return out;
   const queryParts = [];
@@ -3344,7 +3408,30 @@ class AgyCockpitServer {
     this.brainDir = options.brainDir || path.join(this.appDataDir, 'brain');
     this.dataDir = options.dataDir || resolveDataDir(this.appDataDir);
     this.projectsDir = options.projectsDir || resolveProjectsDir();
+    this.explicitPluginDir = options.pluginDir ? path.resolve(options.pluginDir) : '';
+    this.pluginDir = this.explicitPluginDir || path.join(path.dirname(this.projectsDir), 'plugins', PLUGIN_ID);
     this.uiHtmlPath = options.uiHtmlPath || path.join(__dirname, 'ui.html');
+    this._uiHtmlCache = { path: '', mtimeMs: -1, size: -1, content: '', hits: 0, misses: 0 };
+    this.hudBridge = options.hudBridge || new HudHostBridge({
+      pluginDir: this.pluginDir,
+      bundledAssetsDir: options.bundledAssetsDir,
+      sidecarManifestPath: options.sidecarManifestPath,
+      isolatedAssets: options.isolatedAssets,
+      syncBundledAssets: options.syncBundledAssets
+    });
+    this.cdpInjector = options.cdpInjector === false
+      ? null
+      : (options.cdpInjector || new CdpHudInjector({
+          pluginDir: this.pluginDir,
+          hudBridge: this.hudBridge,
+          hudScriptPath: options.hudScriptPath,
+          getSidecarPort: () => this.port,
+          getSidecarToken: () => this.token,
+          onStateChange: () => {
+            this.stateVersion += 1;
+          },
+          ...(options.cdpOptions && typeof options.cdpOptions === 'object' ? options.cdpOptions : {})
+        }));
 
     const envPort = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || '', 10);
     this.port = options.port !== undefined
@@ -3449,7 +3536,85 @@ class AgyCockpitServer {
       this.bootScriptMtimeMs = 0;
     }
 
+    this.lastHudPrefsDiskCheckMs = 0;
+    this.lastSeenHudPrefsStatKey = '';
     this.loadPersistentCaches();
+  }
+
+  syncExternalHudPrefsIfNeeded(force = false) {
+    if (!this.hudBridge || !this.hudBridge.prefsPath) return;
+    const now = Date.now();
+    if (!force && this.lastHudPrefsDiskCheckMs > 0 && now - this.lastHudPrefsDiskCheckMs < 1000) {
+      return;
+    }
+    this.lastHudPrefsDiskCheckMs = now;
+    let statKey = '0:0';
+    try {
+      const st = fs.statSync(this.hudBridge.prefsPath, { throwIfNoEntry: false });
+      if (st && st.isFile()) {
+        statKey = `${Math.floor(st.mtimeMs || 0)}:${st.size || 0}`;
+      }
+    } catch {
+      statKey = '0:0';
+    }
+    const isFirstCheck = this.lastSeenHudPrefsStatKey === '';
+    if (!isFirstCheck && statKey === this.lastSeenHudPrefsStatKey) {
+      return;
+    }
+    this.lastSeenHudPrefsStatKey = statKey;
+    if (isFirstCheck && statKey === '0:0') {
+      return;
+    }
+    try {
+      const prefs = this.hudBridge.loadPrefs();
+      const nextEnabled = prefs.cdpInjectionEnabled !== false;
+      const nextAutoPatch = prefs.cdpAutoPatchShortcuts !== false;
+      if (
+        this.cdpInjector &&
+        (nextEnabled !== Boolean(this.cdpInjector.enabled) ||
+          nextAutoPatch !== Boolean(this.cdpInjector.autoPatchShortcuts))
+      ) {
+        this.stateVersion += 1;
+        if (typeof this.cdpInjector.syncWithPrefs === 'function') {
+          void Promise.resolve(this.cdpInjector.syncWithPrefs(prefs)).catch(() => {});
+        }
+      }
+    } catch {}
+  }
+
+  getHudInjectionStatus() {
+    this.syncExternalHudPrefsIfNeeded(false);
+    if (this.cdpInjector && typeof this.cdpInjector.getStatus === 'function') {
+      return this.cdpInjector.getStatus();
+    }
+    const prefs = this.hudBridge.loadPrefs();
+    const cdpEnabled = prefs.cdpInjectionEnabled !== false;
+    return {
+      cdpEnabled,
+      autoPatchShortcuts: prefs.cdpAutoPatchShortcuts !== false,
+      state: cdpEnabled ? 'injector_not_started' : 'disabled',
+      mode: cdpEnabled ? 'pending' : 'asar_only',
+      port: null,
+      injectedTargets: 0,
+      detail: cdpEnabled ? 'CDP 注入引擎待启动' : 'CDP 动态注入已关闭'
+    };
+  }
+
+  getPublicHudCdpSummary() {
+    this.syncExternalHudPrefsIfNeeded(false);
+    if (this.cdpInjector && typeof this.cdpInjector.getPublicSummary === 'function') {
+      return this.cdpInjector.getPublicSummary();
+    }
+    const st = this.getHudInjectionStatus();
+    return {
+      cdpEnabled: Boolean(st.cdpEnabled),
+      autoPatchShortcuts: Boolean(st.autoPatchShortcuts),
+      state: st.state || 'disabled',
+      mode: st.mode || 'asar_only',
+      port: st.port ?? null,
+      injectedTargets: Number(st.injectedTargets) || 0,
+      detail: st.detail || ''
+    };
   }
 
   loadArchivedData() {
@@ -3678,6 +3843,26 @@ class AgyCockpitServer {
       const obj = Object.fromEntries(this.metadataWorkspaceCache.entries());
       writeJsonAtomic(this.metadataCachePath, { version: 2, entries: obj });
     } catch {}
+  }
+
+  loadUiHtmlRaw() {
+    const fp = this.uiHtmlPath;
+    const st = fs.statSync(fp);
+    const c = this._uiHtmlCache;
+    if (c && c.path === fp && c.mtimeMs === st.mtimeMs && c.size === st.size && c.content) {
+      c.hits += 1;
+      return c.content;
+    }
+    const content = fs.readFileSync(fp, 'utf-8');
+    this._uiHtmlCache = {
+      path: fp,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      content,
+      hits: c ? c.hits : 0,
+      misses: (c ? c.misses : 0) + 1
+    };
+    return content;
   }
 
   loadPreloadJs() {
@@ -3934,6 +4119,16 @@ class AgyCockpitServer {
               entry.handoffRpcPendingMs = 0;
               anyChanged = true;
             }
+          }
+        }
+
+        const seenSummaryIds = new Set(
+          Object.keys(summaries).map((k) => String(k || '').trim().toLowerCase())
+        );
+        for (const [cid, meta] of this.lsTrajectoryMeta.entries()) {
+          if (!seenSummaryIds.has(cid) && meta && Array.isArray(meta.waitingSteps) && meta.waitingSteps.length > 0) {
+            meta.waitingSteps = [];
+            anyChanged = true;
           }
         }
 
@@ -5771,9 +5966,11 @@ class AgyCockpitServer {
     if (!force && this.cachedInstallMeta) return this.cachedInstallMeta;
     const parentDir = path.resolve(__dirname, '..', '..');
     const defaultDir = path.join(path.dirname(this.projectsDir), 'plugins', 'gemini-neko-cockpit');
-    const pluginDir = isFile(path.join(parentDir, 'plugin.json')) && !isDirectory(path.join(parentDir, '.git'))
-      ? parentDir
-      : defaultDir;
+    const pluginDir = this.explicitPluginDir || (
+      isFile(path.join(parentDir, 'plugin.json')) && !isDirectory(path.join(parentDir, '.git'))
+        ? parentDir
+        : defaultDir
+    );
     const metaPath = path.join(pluginDir, 'install_meta.json');
     let installedCommit = '';
     let repoRoot = '';
@@ -5788,7 +5985,7 @@ class AgyCockpitServer {
         }
       } catch {}
     }
-    if (!repoRoot && isDirectory(path.join(parentDir, '.git'))) {
+    if (!repoRoot && !this.explicitPluginDir && isDirectory(path.join(parentDir, '.git'))) {
       repoRoot = normalizeWorkspacePath(parentDir);
     }
     this.cachedInstallMeta = { pluginDir, metaPath, installedCommit, repoRoot };
@@ -5907,8 +6104,19 @@ class AgyCockpitServer {
 
       const { pluginDir, metaPath, repoRoot } = this.readPluginInstallMeta(false);
       const sidecarDir = path.join(pluginDir, 'sidecars', 'neko-cockpit');
+      const hudDir = path.join(pluginDir, 'hud');
       const targetCommit = st.remoteCommit;
-      const relFiles = ['plugin.json', 'README.md', 'sidecars/neko-cockpit/sidecar.json', 'sidecars/neko-cockpit/server.cjs', 'sidecars/neko-cockpit/ui.html'];
+      const relFiles = [
+        'plugin.json',
+        'README.md',
+        'hud/main_bridge.js',
+        'hud/preload_hud.js',
+        'sidecars/neko-cockpit/sidecar.json',
+        'sidecars/neko-cockpit/server.cjs',
+        'sidecars/neko-cockpit/ui.html',
+        'sidecars/neko-cockpit/hud_host_bridge.cjs',
+        'sidecars/neko-cockpit/cdp_injector.cjs'
+      ];
       const fileBuffers = new Map();
 
       if (repoRoot && isDirectory(path.join(repoRoot, '.git'))) {
@@ -5954,25 +6162,69 @@ class AgyCockpitServer {
 
       const serverBuf = fileBuffers.get('sidecars/neko-cockpit/server.cjs');
       const uiBuf = fileBuffers.get('sidecars/neko-cockpit/ui.html');
-      if (!serverBuf || serverBuf.length < 1000 || !uiBuf || uiBuf.length < 1000) {
-        return failUpdate(502, 'Downloaded sidecar files are unexpectedly truncated');
+      const hostBridgeBuf = fileBuffers.get('sidecars/neko-cockpit/hud_host_bridge.cjs');
+      const cdpInjectorBuf = fileBuffers.get('sidecars/neko-cockpit/cdp_injector.cjs');
+      const preloadHudBuf = fileBuffers.get('hud/preload_hud.js');
+      const mainBridgeBuf = fileBuffers.get('hud/main_bridge.js');
+      if (
+        !serverBuf || serverBuf.length < 1000 ||
+        !uiBuf || uiBuf.length < 1000 ||
+        !preloadHudBuf || preloadHudBuf.length < 1000 ||
+        !mainBridgeBuf || mainBridgeBuf.length < 1000 ||
+        !hostBridgeBuf || hostBridgeBuf.length < 500 ||
+        !cdpInjectorBuf || cdpInjectorBuf.length < 500
+      ) {
+        return failUpdate(502, 'Downloaded sidecar or HUD files are unexpectedly truncated');
       }
 
       const destServerPath = path.join(sidecarDir, 'server.cjs');
-      let serverChanged = true;
-      if (isFile(destServerPath)) {
+      const destHostBridgePath = path.join(sidecarDir, 'hud_host_bridge.cjs');
+      const destCdpInjectorPath = path.join(sidecarDir, 'cdp_injector.cjs');
+      const hasFileChanged = (destPath, nextBuf) => {
+        if (!isFile(destPath)) return true;
         try {
-          serverChanged = !fs.readFileSync(destServerPath).equals(serverBuf);
-        } catch {}
-      }
+          return !fs.readFileSync(destPath).equals(nextBuf);
+        } catch {
+          return true;
+        }
+      };
+      const serverChanged =
+        hasFileChanged(destServerPath, serverBuf) ||
+        hasFileChanged(destHostBridgePath, hostBridgeBuf) ||
+        hasFileChanged(destCdpInjectorPath, cdpInjectorBuf);
 
       parsedSidecarManifest.command = process.execPath.replace(/\\/g, '/');
       try {
+        let keepPinned = false;
+        const existingManifestPath = path.join(sidecarDir, 'sidecar.json');
+        if (isFile(existingManifestPath)) {
+          const existingManifest = JSON.parse(fs.readFileSync(existingManifestPath, 'utf-8'));
+          if (existingManifest?.ui_config?.views?.[0]?.show_in_toolbar === true) {
+            keepPinned = true;
+          }
+        }
+        const prefsPath = path.join(pluginDir, 'hud_prefs.json');
+        if (!keepPinned && isFile(prefsPath)) {
+          const savedPrefs = JSON.parse(fs.readFileSync(prefsPath, 'utf-8'));
+          if (savedPrefs && savedPrefs.pinObserverToolbar === true) {
+            keepPinned = true;
+          }
+        }
+        if (keepPinned && parsedSidecarManifest?.ui_config?.views?.[0]) {
+          parsedSidecarManifest.ui_config.views[0].show_in_toolbar = true;
+        }
+      } catch {}
+
+      try {
         writeFileAtomic(path.join(pluginDir, 'plugin.json'), fileBuffers.get('plugin.json'));
         writeFileAtomic(path.join(pluginDir, 'README.md'), fileBuffers.get('README.md'));
+        writeFileAtomic(path.join(hudDir, 'main_bridge.js'), mainBridgeBuf);
+        writeFileAtomic(path.join(hudDir, 'preload_hud.js'), preloadHudBuf);
         writeJsonAtomic(path.join(sidecarDir, 'sidecar.json'), parsedSidecarManifest, undefined, true);
         writeFileAtomic(destServerPath, serverBuf);
         writeFileAtomic(path.join(sidecarDir, 'ui.html'), uiBuf);
+        writeFileAtomic(destHostBridgePath, hostBridgeBuf);
+        writeFileAtomic(destCdpInjectorPath, cdpInjectorBuf);
         writeJsonAtomic(metaPath, { installedCommit: targetCommit, repoRoot, installedAtMs: Date.now() }, undefined, true);
       } catch (writeErr) {
         return failUpdate(500, `Failed to write updated plugin files: ${writeErr.message}`);
@@ -7244,7 +7496,8 @@ class AgyCockpitServer {
         version: this.stateVersion,
         uiMtimeMs,
         traceEnabled: this.isTraceEnabled(),
-        refreshMs: Number(this.lastRefreshDurationMs.toFixed(2))
+        refreshMs: Number(this.lastRefreshDurationMs.toFixed(2)),
+        hudCdp: this.getPublicHudCdpSummary()
       };
     }
 
@@ -7411,6 +7664,7 @@ class AgyCockpitServer {
       accountQuotas: this.getRememberedAccountQuotasList(),
       diagnostics: this.getDiagnosticsStatusPayload(query),
       pluginUpdate: this.getPluginUpdatePayload(),
+      hudCdp: this.getPublicHudCdpSummary(),
       workspaces,
       archivedProjects,
       archivedConversations,
@@ -7838,26 +8092,53 @@ class AgyCockpitServer {
 
   validateToken(req, urlObj) {
     if (urlObj.pathname === '/preload.js') return true;
-    if (!this.token) return true;
-    const headerTok = req.headers['x-sidecar-token'];
+    const expected = typeof this.token === 'string' ? this.token.trim() : '';
+    if (!expected) return true;
+    const rawHeader = req.headers['x-sidecar-token'];
+    const headerTok = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    if (typeof headerTok === 'string' && safeCompareTokens(headerTok, expected)) {
+      return true;
+    }
     const queryTok = urlObj.searchParams.get('token');
-    return headerTok === this.token || queryTok === this.token;
+    if (typeof queryTok === 'string' && safeCompareTokens(queryTok, expected)) {
+      return true;
+    }
+    return false;
   }
 
-  readJsonBody(req) {
+  readJsonBody(req, maxBytes = 10 * 1024 * 1024, options = {}) {
+    const softLimit = Boolean(options && options.softLimit);
+    const hardCap = Math.max(maxBytes, 32 * 1024 * 1024);
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let tooLarge = false;
+      let settled = false;
       req.on('data', (chunk) => {
+        if (settled) return;
         total += chunk.length;
-        if (total > 10 * 1024 * 1024) {
-          reject(new Error('Payload too large'));
-          req.destroy();
+        if (total > maxBytes) {
+          if (!softLimit || total > hardCap) {
+            settled = true;
+            reject(new Error('Payload too large'));
+            req.destroy();
+            return;
+          }
+          tooLarge = true;
+          chunks.length = 0;
           return;
         }
-        chunks.push(chunk);
+        if (!tooLarge) {
+          chunks.push(chunk);
+        }
       });
       req.on('end', () => {
+        if (settled) return;
+        settled = true;
+        if (tooLarge) {
+          resolve({ __payloadTooLarge: true, receivedBytes: total });
+          return;
+        }
         const raw = Buffer.concat(chunks).toString('utf-8').trim();
         if (!raw) {
           resolve({});
@@ -7869,39 +8150,265 @@ class AgyCockpitServer {
           resolve({});
         }
       });
-      req.on('error', reject);
+      req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
+  }
+
+  buildHudSummaryPayload({ convId = '', strict = false, refresh = false, incrementalOnly = false } = {}) {
+    const reqConvId = typeof convId === 'string' ? convId.trim().toLowerCase() : '';
+    const strictMode = Boolean(strict);
+    const useIncremental = Boolean(incrementalOnly || !refresh);
+    if (useIncremental && reqConvId && UUID_RE.test(reqConvId)) {
+      this.refreshSingleEntry(reqConvId);
+    }
+    const statusPayload = this.handleStatusRequest({
+      activeConvId: reqConvId || '',
+      force: (refresh && !useIncremental) ? '1' : '0'
+    });
+    const cards = Array.isArray(statusPayload.conversations) ? statusPayload.conversations : [];
+    let activeCard = null;
+    let exactStub = null;
+    if (reqConvId) {
+      activeCard = cards.find((c) => c.id === reqConvId) || null;
+      if (!activeCard && UUID_RE.test(reqConvId)) {
+        if (!this.convCache.has(reqConvId)) {
+          void this.syncTrajectoriesFromLanguageServer(false);
+        }
+        void this.resolveConversationModelAsync(reqConvId, Boolean(refresh));
+        exactStub = {
+          id: reqConvId,
+          title: '新对话',
+          projectName: '',
+          isThinking: false,
+          waitState: '',
+          waitToolName: '',
+          modelEnum: '',
+          modelLabel: '',
+          rounds: 0,
+          steps: 0,
+          tokPerSec: 0,
+          ttftMs: 0,
+          totalTokens: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          cacheHitPct: null,
+          contextTokens: 0,
+          contextMaxTokens: 0,
+          contextPct: 0,
+          contextSource: 'none',
+          compactions: 0,
+          pollution: { id: 'fresh', label: 'Fresh' },
+          verbatimPrompts: 0,
+          compactedPrompts: 0,
+          subagentCount: 0,
+          subagentTokens: 0,
+          tokenBreakdown: null
+        };
+      } else if (!activeCard && !strictMode) {
+        activeCard = cards[0] || null;
+      }
+    } else if (!strictMode) {
+      activeCard = cards[0] || null;
+    }
+    if (activeCard && UUID_RE.test(activeCard.id)) {
+      void this.resolveConversationModelAsync(activeCard.id, Boolean(refresh));
+    }
+    const gm = activeCard ? (this.genMetaCache.get(activeCard.id) || null) : null;
+    const waitingProjects = [];
+    for (const [cid, meta] of this.lsTrajectoryMeta.entries()) {
+      if (!meta || !Array.isArray(meta.waitingSteps) || meta.waitingSteps.length === 0) continue;
+      const ws0 = meta.waitingSteps[0];
+      const proj = meta.projectId ? this.projectsRegistry.get(meta.projectId) : null;
+      const projName =
+        (proj && proj.name) ||
+        (meta.workspacePath ? getWorkspaceLabel(meta.workspacePath) : '') ||
+        meta.annotTitle ||
+        meta.summary ||
+        '当前项目';
+      waitingProjects.push({
+        key: `${cid}:${ws0.stepIndex}`,
+        convId: cid,
+        projectId: meta.projectId || '',
+        projectName: projName,
+        convTitle: meta.annotTitle || meta.summary || '',
+        kind: ws0.kind || 'review',
+        label: ws0.label || '审查需求待确认',
+        stepIndex: ws0.stepIndex,
+        updatedAtMs: meta.lastModifiedMs || 0
+      });
+    }
+    waitingProjects.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+
+    let conv = activeCard ? {
+      id: activeCard.id,
+      title: activeCard.title,
+      projectName: activeCard.workspaceName || '',
+      isThinking: activeCard.isThinking,
+      waitState: activeCard.waitState,
+      waitToolName: activeCard.waitToolName,
+      modelEnum: activeCard.modelEnum,
+      modelLabel: activeCard.modelLabel,
+      rounds: activeCard.rounds || 0,
+      steps: activeCard.steps || 0,
+      tokPerSec: activeCard.tokPerSec || 0,
+      effectiveTokPerSec: activeCard.effectiveTokPerSec || 0,
+      ttftMs: activeCard.ttftMs || 0,
+      totalTokens: activeCard.totalTokens || 0,
+      inputTokens: activeCard.totalInputTokens || 0,
+      cacheReadTokens: activeCard.totalCacheReadTokens || 0,
+      outputTokens: activeCard.totalOutputTokens || 0,
+      cacheHitPct: activeCard.cacheHitPct,
+      activeCacheHitPct: activeCard.activeCacheHitPct,
+      latestCacheHitPct: activeCard.latestCacheHitPct,
+      cumulativeCacheHitPct: activeCard.cumulativeCacheHitPct,
+      contextTokens: activeCard.currentTokens || 0,
+      contextMaxTokens: activeCard.observedCeiling || 0,
+      contextPct: activeCard.contextRatio !== null ? Math.round(activeCard.contextRatio * 1000) / 10 : null,
+      contextSource: activeCard.contextSource || 'observed',
+      compactions: activeCard.compactCount || 0,
+      pollution: activeCard.pollution,
+      verbatimPrompts: activeCard.verbatimPrompts || 0,
+      compactedPrompts: activeCard.compactedPrompts || 0,
+      subagentCount: Array.isArray(activeCard.subagents) ? activeCard.subagents.length : 0,
+      subagentTokens: activeCard.subagentTokens || 0,
+      tokenBreakdown: (gm && gm.tokenBreakdown)
+        ? scaleTokenBreakdown(gm.tokenBreakdown, activeCard.currentInputTokens || 0, activeCard.currentTokens || 0)
+        : null
+    } : exactStub;
+
+    if (strictMode && !reqConvId) {
+      conv = null;
+    }
+
+    if (conv && reqConvId) {
+      const matchedWait = waitingProjects.find((w) => w && w.convId === reqConvId);
+      if (matchedWait && !conv.waitState) {
+        conv.waitState = matchedWait.kind || 'review';
+      }
+      if (!conv.projectName) {
+        if (matchedWait && matchedWait.projectName) {
+          conv.projectName = matchedWait.projectName;
+        } else {
+          const meta = this.lsTrajectoryMeta.get(reqConvId);
+          if (meta) {
+            const proj = meta.projectId ? this.projectsRegistry.get(meta.projectId) : null;
+            conv.projectName = (proj && proj.name) || (meta.workspacePath ? getWorkspaceLabel(meta.workspacePath) : '') || '';
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      ts: Date.now(),
+      port: this.port,
+      strict: strictMode,
+      requestedConvId: reqConvId || '',
+      waitingProjects,
+      conv,
+      quota: statusPayload.quota || this.cachedQuota || null,
+      plan: this.cachedPlanInfo,
+      accountQuotas: this.getRememberedAccountQuotasList(),
+      hudCdp: this.getPublicHudCdpSummary()
+    };
+  }
+
+  async handleHudStateRequest(query = {}) {
+    const reqConvId = typeof query.convId === 'string' ? query.convId.trim().toLowerCase() : '';
+    const mode = typeof query.mode === 'string' ? query.mode.trim().toLowerCase() : '';
+    const forceMode = typeof query.force === 'string' ? query.force.trim().toLowerCase() : '';
+    const isTurnEnd = forceMode === 'turn-end' || mode === 'turn-end';
+    const isBusy = mode === 'busy';
+    const isExplicitForce = !isTurnEnd && !isBusy && (forceMode === '1' || forceMode === 'true' || query.refresh === '1');
+    const strictMode = query.strict !== '0';
+
+    const tasks = [];
+    const trajIntervalMs = isBusy ? 3000 : 4000;
+    if (!this.trajectoriesInitialSyncDone || isTurnEnd || isExplicitForce || (Date.now() - this.lsTrajectoriesFetchedAtMs >= trajIntervalMs)) {
+      tasks.push(
+        Promise.race([
+          this.syncTrajectoriesFromLanguageServer(isTurnEnd || isExplicitForce).catch(() => false),
+          new Promise((r) => setTimeout(r, 1400))
+        ])
+      );
+    }
+    if (isTurnEnd) {
+      tasks.push(
+        Promise.race([
+          this.refreshQuotaSummary({ maxAgeMs: 0, forceRemote: true }).catch(() => null),
+          new Promise((r) => setTimeout(r, 2200))
+        ])
+      );
+    } else {
+      void this.refreshQuotaSummary({ maxAgeMs: isExplicitForce ? 4000 : 20000, forceRemote: isExplicitForce });
+    }
+    void this.refreshUserPlanAsync();
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+    return this.buildHudSummaryPayload({
+      convId: reqConvId,
+      strict: strictMode,
+      refresh: isExplicitForce,
+      incrementalOnly: !isExplicitForce
     });
   }
 
   async handleRequest(req, res) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      sendJson(res, 403, { error: 'forbidden_host' });
       return;
     }
 
     const urlObj = new URL(req.url || '/', `http://${BIND_HOST}:${this.port || DEFAULT_PORT}`);
     const pathname = urlObj.pathname;
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+    const expectedToken = typeof this.token === 'string' ? this.token.trim() : '';
+    const hasAuthToken = Boolean(expectedToken);
+    const isDocOrScriptRoute = pathname === '/' || pathname === '/ui.html' || pathname === '/preload.js';
+    const allowNullOrigin = hasAuthToken && !isDocOrScriptRoute;
+
+    if (reqOrigin !== undefined && !isAllowedCorsOrigin(reqOrigin, { allowNullOrigin })) {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      sendJson(res, 403, { error: 'forbidden_origin' });
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (reqOrigin && !isDocOrScriptRoute) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
 
     if (req.method === 'GET' && (pathname === '/' || pathname === '/ui.html')) {
       try {
-        const rawHtml = fs.readFileSync(this.uiHtmlPath, 'utf-8');
-        const reqToken =
-          urlObj.searchParams.get('token')?.trim() ||
-          (typeof req.headers['x-sidecar-token'] === 'string' ? req.headers['x-sidecar-token'].trim() : '') ||
-          this.token;
-        const reqConvId =
+        const rawHtml = this.loadUiHtmlRaw();
+        const verifiedToken = (hasAuthToken && this.validateToken(req, urlObj)) ? expectedToken : '';
+        const rawConvId =
           urlObj.searchParams.get('conversationId')?.trim() ||
-          process.env.ANTIGRAVITY_CONVERSATION_ID ||
+          (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() ||
           '';
-        const body = rewriteUiHtmlLinks(rawHtml, reqToken, reqConvId);
+        const reqConvId = UUID_RE.test(rawConvId) ? rawConvId.toLowerCase() : '';
+        const body = rewriteUiHtmlLinks(rawHtml, verifiedToken, reqConvId);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store'
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
         });
         res.end(body);
       } catch (err) {
@@ -7914,15 +8421,27 @@ class AgyCockpitServer {
     if (req.method === 'GET' && pathname === '/preload.js') {
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
       });
       res.end(this.loadPreloadJs());
       return;
     }
 
-    if (req.method !== 'GET' && !this.validateToken(req, urlObj)) {
+    if (!this.validateToken(req, urlObj)) {
+      if (reqOrigin && reqOrigin.toLowerCase() !== 'null') {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+      }
       sendJson(res, 401, { error: 'unauthorized' });
       return;
+    }
+
+    if (reqOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
     }
 
     const query = Object.fromEntries(urlObj.searchParams.entries());
@@ -7986,137 +8505,145 @@ class AgyCockpitServer {
     }
 
     if (req.method === 'GET' && pathname === '/api/hud-summary') {
+      const mode = typeof query.mode === 'string' ? query.mode.trim().toLowerCase() : '';
+      const isTurnEnd = mode === 'turn-end';
+      const isBusy = mode === 'busy';
+      const isExplicitRefresh = !isBusy && !isTurnEnd && query.refresh === '1';
       if (!this.trajectoriesInitialSyncDone) {
         await this.syncTrajectoriesFromLanguageServer(false);
-      } else {
-        void this.syncTrajectoriesFromLanguageServer(query.refresh === '1');
+      } else if (isExplicitRefresh || isTurnEnd || !isBusy || (Date.now() - this.lsTrajectoriesFetchedAtMs >= 3000)) {
+        void this.syncTrajectoriesFromLanguageServer(isExplicitRefresh || isTurnEnd);
       }
-      void this.refreshQuotaSummary({ maxAgeMs: query.refresh === '1' ? 4000 : 20000, forceRemote: query.refresh === '1' });
+      void this.refreshQuotaSummary({ maxAgeMs: isExplicitRefresh ? 4000 : 20000, forceRemote: isExplicitRefresh });
       void this.refreshUserPlanAsync();
-      const statusPayload = this.handleStatusRequest({ activeConvId: query.convId || '', force: query.refresh === '1' ? '1' : '0' });
-      const cards = Array.isArray(statusPayload.conversations) ? statusPayload.conversations : [];
-      const reqConvId = typeof query.convId === 'string' ? query.convId.trim().toLowerCase() : '';
       const strictMode = query.strict === '1' || Object.prototype.hasOwnProperty.call(query, 'convId');
-      let activeCard = null;
-      let exactStub = null;
-      if (reqConvId) {
-        activeCard = cards.find((c) => c.id === reqConvId) || null;
-        if (!activeCard && UUID_RE.test(reqConvId)) {
-          // Strict per-conversation binding: never fall back to another conversation/window.
-          if (!this.convCache.has(reqConvId)) {
-            void this.syncTrajectoriesFromLanguageServer(false);
-          }
-          void this.resolveConversationModelAsync(reqConvId, query.refresh === '1');
-          exactStub = {
-            id: reqConvId,
-            title: '新对话',
-            isThinking: false,
-            waitState: '',
-            waitToolName: '',
-            modelEnum: '',
-            modelLabel: '',
-            rounds: 0,
-            steps: 0,
-            tokPerSec: 0,
-            ttftMs: 0,
-            totalTokens: 0,
-            inputTokens: 0,
-            cacheReadTokens: 0,
-            outputTokens: 0,
-            cacheHitPct: null,
-            contextTokens: 0,
-            contextMaxTokens: 0,
-            contextPct: 0,
-            contextSource: 'none',
-            compactions: 0,
-            pollution: { id: 'fresh', label: 'Fresh' },
-            verbatimPrompts: 0,
-            compactedPrompts: 0,
-            subagentCount: 0,
-            subagentTokens: 0,
-            tokenBreakdown: null
-          };
-        } else if (!activeCard && !strictMode) {
-          activeCard = cards[0] || null;
-        }
-      } else if (!strictMode) {
-        activeCard = cards[0] || null;
-      }
-      if (activeCard && UUID_RE.test(activeCard.id)) {
-        void this.resolveConversationModelAsync(activeCard.id, query.refresh === '1');
-      }
-      const gm = activeCard ? (this.genMetaCache.get(activeCard.id) || null) : null;
-      const waitingProjects = [];
-      for (const [cid, meta] of this.lsTrajectoryMeta.entries()) {
-        if (!meta || !Array.isArray(meta.waitingSteps) || meta.waitingSteps.length === 0) continue;
-        const ws0 = meta.waitingSteps[0];
-        const proj = meta.projectId ? this.projectsRegistry.get(meta.projectId) : null;
-        const projName =
-          (proj && proj.name) ||
-          (meta.workspacePath ? getWorkspaceLabel(meta.workspacePath) : '') ||
-          meta.annotTitle ||
-          meta.summary ||
-          '当前项目';
-        waitingProjects.push({
-          key: `${cid}:${ws0.stepIndex}`,
-          convId: cid,
-          projectId: meta.projectId || '',
-          projectName: projName,
-          convTitle: meta.annotTitle || meta.summary || '',
-          kind: ws0.kind || 'review',
-          label: ws0.label || '审查需求待确认',
-          stepIndex: ws0.stepIndex,
-          updatedAtMs: meta.lastModifiedMs || 0
-        });
-      }
-      waitingProjects.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
-
-      sendJson(res, 200, {
-        ok: true,
-        ts: Date.now(),
-        port: this.port,
+      const payload = this.buildHudSummaryPayload({
+        convId: query.convId || '',
         strict: strictMode,
-        requestedConvId: reqConvId || '',
-        waitingProjects,
-        conv: activeCard ? {
-          id: activeCard.id,
-          title: activeCard.title,
-          projectName: activeCard.workspaceName || '',
-          isThinking: activeCard.isThinking,
-          waitState: activeCard.waitState,
-          waitToolName: activeCard.waitToolName,
-          modelEnum: activeCard.modelEnum,
-          modelLabel: activeCard.modelLabel,
-          rounds: activeCard.rounds || 0,
-          steps: activeCard.steps || 0,
-          tokPerSec: activeCard.tokPerSec || 0,
-          effectiveTokPerSec: activeCard.effectiveTokPerSec || 0,
-          ttftMs: activeCard.ttftMs || 0,
-          totalTokens: activeCard.totalTokens || 0,
-          inputTokens: activeCard.totalInputTokens || 0,
-          cacheReadTokens: activeCard.totalCacheReadTokens || 0,
-          outputTokens: activeCard.totalOutputTokens || 0,
-          cacheHitPct: activeCard.cacheHitPct,
-          activeCacheHitPct: activeCard.activeCacheHitPct,
-          latestCacheHitPct: activeCard.latestCacheHitPct,
-          cumulativeCacheHitPct: activeCard.cumulativeCacheHitPct,
-          contextTokens: activeCard.currentTokens || 0,
-          contextMaxTokens: activeCard.observedCeiling || 0,
-          contextPct: activeCard.contextRatio !== null ? Math.round(activeCard.contextRatio * 1000) / 10 : null,
-          contextSource: activeCard.contextSource || 'observed',
-          compactions: activeCard.compactCount || 0,
-          pollution: activeCard.pollution,
-          verbatimPrompts: activeCard.verbatimPrompts || 0,
-          compactedPrompts: activeCard.compactedPrompts || 0,
-          subagentCount: Array.isArray(activeCard.subagents) ? activeCard.subagents.length : 0,
-          subagentTokens: activeCard.subagentTokens || 0,
-          tokenBreakdown: (gm && gm.tokenBreakdown)
-            ? scaleTokenBreakdown(gm.tokenBreakdown, activeCard.currentInputTokens || 0, activeCard.currentTokens || 0)
-            : null
-        } : exactStub,
-        quota: statusPayload.quota || this.cachedQuota || null,
-        plan: this.cachedPlanInfo,
-        accountQuotas: this.getRememberedAccountQuotasList()
+        refresh: isExplicitRefresh,
+        incrementalOnly: !isExplicitRefresh
+      });
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/hud/boot') {
+      const payload = this.hudBridge.getBootPayload({
+        sidecarInfo: { host: BIND_HOST, port: this.port, pid: process.pid },
+        runtimeMode: 'cdp',
+        injectionStatus: this.getHudInjectionStatus()
+      });
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/prefs') {
+      const body = await this.readJsonBody(req);
+      const prevPrefs = this.hudBridge.loadPrefs();
+      const nextPrefs = this.hudBridge.savePrefs(body);
+      try {
+        const st = fs.statSync(this.hudBridge.prefsPath, { throwIfNoEntry: false });
+        this.lastSeenHudPrefsStatKey = (st && st.isFile())
+          ? `${Math.floor(st.mtimeMs || 0)}:${st.size || 0}`
+          : '0:0';
+        this.lastHudPrefsDiskCheckMs = Date.now();
+      } catch {}
+      const cdpChanged =
+        prevPrefs.cdpInjectionEnabled !== nextPrefs.cdpInjectionEnabled ||
+        prevPrefs.cdpAutoPatchShortcuts !== nextPrefs.cdpAutoPatchShortcuts;
+      if (cdpChanged) {
+        this.stateVersion += 1;
+        if (this.cdpInjector && typeof this.cdpInjector.syncWithPrefs === 'function') {
+          try {
+            await Promise.resolve(this.cdpInjector.syncWithPrefs(nextPrefs));
+          } catch {}
+        }
+      }
+      sendJson(res, 200, nextPrefs);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/record-turn-quota') {
+      const body = await this.readJsonBody(req);
+      const result = this.hudBridge.recordTurnQuota(body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/upload-frame') {
+      const body = await this.readJsonBody(req, 12 * 1024 * 1024, { softLimit: true });
+      if (body && body.__payloadTooLarge) {
+        sendJson(res, 200, { ok: false, error: '图片为空或超过 6MB 限制' });
+        return;
+      }
+      const result = this.hudBridge.uploadCustomFrame(body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/reset-frames') {
+      const body = await this.readJsonBody(req);
+      const result = this.hudBridge.resetCustomFrames(body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/upload-audio') {
+      const body = await this.readJsonBody(req, 15 * 1024 * 1024, { softLimit: true });
+      if (body && body.__payloadTooLarge) {
+        sendJson(res, 200, { ok: false, error: '音频文件为空或超过 8MB 限制' });
+        return;
+      }
+      const result = this.hudBridge.uploadCustomAudio(body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/reset-audio') {
+      const body = await this.readJsonBody(req);
+      const result = this.hudBridge.resetCustomAudio(body);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/hud/state') {
+      const payload = await this.handleHudStateRequest(query);
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/hud/conversations') {
+      const statusPayload = this.handleStatusRequest({
+        force: (query.refresh === '1' || query.force === '1') ? '1' : '0'
+      });
+      sendJson(res, 200, this.hudBridge.listRecentConversations(statusPayload));
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/hud/repair-shortcuts') {
+      if (this.cdpInjector && typeof this.cdpInjector.ensureCdpLaunchShortcuts === 'function') {
+        try {
+          const report = await Promise.resolve(this.cdpInjector.ensureCdpLaunchShortcuts({ force: true }));
+          this.stateVersion += 1;
+          sendJson(res, 200, {
+            ok: true,
+            ...(report && typeof report === 'object' ? report : {}),
+            hudCdp: this.getPublicHudCdpSummary()
+          });
+        } catch (err) {
+          sendJson(res, 200, {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            hudCdp: this.getPublicHudCdpSummary()
+          });
+        }
+        return;
+      }
+      sendJson(res, 200, {
+        ok: false,
+        pendingInjector: true,
+        error: 'CDP 注入模块尚未挂载',
+        hudCdp: this.getPublicHudCdpSummary()
       });
       return;
     }
@@ -8134,7 +8661,7 @@ class AgyCockpitServer {
     }
 
     if (req.method === 'POST' && pathname === '/api/account-quotas/forget') {
-      const body = await readJsonBody(req);
+      const body = await this.readJsonBody(req);
       const email = body && typeof body.email === 'string' ? body.email : '';
       const accountQuotas = this.forgetAccountQuota(email);
       sendJson(res, 200, { ok: true, accountQuotas });
@@ -8624,7 +9151,7 @@ class AgyCockpitServer {
         }
         const infoObj = { host: BIND_HOST, port: this.port, token: this.token || null, pid: process.pid };
         try {
-          writeJsonAtomic(path.join(path.dirname(this.projectsDir), 'plugins', PLUGIN_ID, 'runtime_server.json'), infoObj, 0o600);
+          writeJsonAtomic(path.join(this.pluginDir, 'runtime_server.json'), infoObj, 0o600);
         } catch {}
         try {
           writeJsonAtomic(
@@ -8651,6 +9178,11 @@ class AgyCockpitServer {
           void this.syncTrajectoriesFromLanguageServer(false);
         }, 5000);
         this.turnQuotaTimer.unref?.();
+        if (this.cdpInjector && typeof this.cdpInjector.start === 'function') {
+          try {
+            this.cdpInjector.start();
+          } catch {}
+        }
         resolve(srv);
       });
     });
@@ -8666,6 +9198,11 @@ class AgyCockpitServer {
   }
 
   async stop() {
+    if (this.cdpInjector && typeof this.cdpInjector.stop === 'function') {
+      try {
+        await Promise.resolve(this.cdpInjector.stop());
+      } catch {}
+    }
     if (this.turnQuotaTimer) {
       clearInterval(this.turnQuotaTimer);
       this.turnQuotaTimer = null;
@@ -8681,7 +9218,7 @@ class AgyCockpitServer {
       fs.rmSync(this.serverInfoPath, { force: true });
     } catch {}
     try {
-      const ptrPath = path.join(path.dirname(this.projectsDir), 'plugins', PLUGIN_ID, 'runtime_server.json');
+      const ptrPath = path.join(this.pluginDir, 'runtime_server.json');
       if (isFile(ptrPath)) {
         const ptr = JSON.parse(fs.readFileSync(ptrPath, 'utf-8'));
         if (ptr && ptr.pid === process.pid) fs.rmSync(ptrPath, { force: true });
@@ -8711,6 +9248,11 @@ if (require.main === module) {
 
 module.exports = {
   AgyCockpitServer,
+  HudHostBridge,
+  CdpHudInjector,
+  safeCompareTokens,
+  isLoopbackHostHeader,
+  isAllowedCorsOrigin,
   LSRPC_CONTRACT_SPECS,
   resolveLanguageServerBinary,
   scanBinarySymbols,

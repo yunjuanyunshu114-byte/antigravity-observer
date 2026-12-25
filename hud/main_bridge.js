@@ -87,6 +87,8 @@
       turnCostBubble: true,
       reviewAlertEnabled: true,
       reviewAlertSound: true,
+      cdpInjectionEnabled: true,
+      cdpAutoPatchShortcuts: true,
       skin: 'purple',
       anchor: { ...DEFAULT_ANCHOR },
       patCount: 0,
@@ -253,6 +255,8 @@
       merged.turnCostBubble = merged.turnCostBubble !== false;
       merged.reviewAlertEnabled = merged.reviewAlertEnabled !== false;
       merged.reviewAlertSound = merged.reviewAlertSound !== false;
+      merged.cdpInjectionEnabled = merged.cdpInjectionEnabled !== false;
+      merged.cdpAutoPatchShortcuts = merged.cdpAutoPatchShortcuts !== false;
       merged.skin = BUILTIN_SKINS.includes(merged.skin) ? merged.skin : 'purple';
       merged.anchor = normalizeAnchor(merged.anchor, rawVer);
       const pats = Number(merged.patCount);
@@ -326,15 +330,47 @@
       return next;
     }
 
-    function readBase64Asset(absPath, maxBytes = 8 * 1024 * 1024) {
+    const MAX_ASSET_CACHE_ENTRIES = 128;
+    const BASE64_ASSET_CACHE = new Map();
+
+    function getAssetCacheKey(absPath) {
+      const resolved = path.resolve(absPath);
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    }
+
+    function readBase64AssetEntry(absPath, maxBytes = 8 * 1024 * 1024) {
       try {
-        if (!absPath || !fs.existsSync(absPath)) return '';
+        if (!absPath) return null;
+        const key = getAssetCacheKey(absPath);
+        if (!fs.existsSync(absPath)) {
+          BASE64_ASSET_CACHE.delete(key);
+          return null;
+        }
         const st = fs.statSync(absPath);
-        if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return '';
-        return fs.readFileSync(absPath).toString('base64');
+        if (!st.isFile() || st.size <= 0 || st.size > maxBytes) {
+          BASE64_ASSET_CACHE.delete(key);
+          return null;
+        }
+        const cached = BASE64_ASSET_CACHE.get(key);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          return cached;
+        }
+        const b64 = fs.readFileSync(absPath).toString('base64');
+        const entry = { mtimeMs: st.mtimeMs, size: st.size, b64, dataUrls: {} };
+        if (!BASE64_ASSET_CACHE.has(key) && BASE64_ASSET_CACHE.size >= MAX_ASSET_CACHE_ENTRIES) {
+          const oldestKey = BASE64_ASSET_CACHE.keys().next().value;
+          if (oldestKey !== undefined) BASE64_ASSET_CACHE.delete(oldestKey);
+        }
+        BASE64_ASSET_CACHE.set(key, entry);
+        return entry;
       } catch {
-        return '';
+        return null;
       }
+    }
+
+    function readBase64Asset(absPath, maxBytes = 8 * 1024 * 1024) {
+      const entry = readBase64AssetEntry(absPath, maxBytes);
+      return entry ? entry.b64 : '';
     }
 
     function readImageDataUrl(absPath, maxBytes = 6 * 1024 * 1024) {
@@ -342,8 +378,12 @@
       const ext = path.extname(absPath).toLowerCase();
       const mime = IMAGE_MIME_MAP[ext];
       if (!mime) return '';
-      const b64 = readBase64Asset(absPath, maxBytes);
-      return b64 ? `data:${mime};base64,${b64}` : '';
+      const entry = readBase64AssetEntry(absPath, maxBytes);
+      if (!entry || !entry.b64) return '';
+      if (!entry.dataUrls[mime]) {
+        entry.dataUrls[mime] = `data:${mime};base64,${entry.b64}`;
+      }
+      return entry.dataUrls[mime];
     }
 
     function getAssetRootCandidates() {
@@ -2385,7 +2425,13 @@
         const qs = new URLSearchParams();
         qs.set('convId', normalizedConvId);
         qs.set('strict', '1');
-        if (forceRefresh) qs.set('refresh', '1');
+        if (forceRefresh === 'busy') {
+          qs.set('mode', 'busy');
+        } else if (forceRefresh === 'turn-end') {
+          qs.set('mode', 'turn-end');
+        } else if (forceRefresh) {
+          qs.set('refresh', '1');
+        }
         if (info.token) qs.set('token', info.token);
         const host = info.host || '127.0.0.1';
         const headers = info.token ? { 'X-Sidecar-Token': info.token } : {};
@@ -2409,7 +2455,7 @@
             timeoutMs: 2200
           });
         }
-        const liveWaitingPromise = fetchLiveWaitingProjects(Boolean(forceRefresh));
+        const liveWaitingPromise = fetchLiveWaitingProjects(Boolean(forceRefresh && forceRefresh !== 'busy'));
         const [res, qRes, liveWait] = await Promise.all([summaryPromise, quotaPromise, liveWaitingPromise]);
         if (res.ok && res.data) {
           if (qRes && qRes.ok && qRes.data && qRes.data.quota) {
@@ -2592,7 +2638,13 @@
       const info = findSidecarServerInfo();
       if (info && info.port) {
         const qs = new URLSearchParams({ days: String(nDays) });
-        if (forceRefresh) qs.set('refresh', '1');
+        if (forceRefresh === 'busy') {
+          qs.set('mode', 'busy');
+        } else if (forceRefresh === 'turn-end') {
+          qs.set('mode', 'turn-end');
+        } else if (forceRefresh) {
+          qs.set('refresh', '1');
+        }
         if (info.token) qs.set('token', info.token);
         const res = await httpJsonRequest({
           host: info.host || '127.0.0.1',

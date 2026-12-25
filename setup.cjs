@@ -10,11 +10,13 @@ const { readAsarLayout, patchAsarArchive, validateAsarCandidate } = require('./s
 
 const REPO_ROOT = __dirname;
 const PLUGIN_ID = 'gemini-neko-cockpit';
-const GEMINI_CONFIG_DIR = process.env.ANTIGRAVITY_CONFIG_DIR
+const IS_CUSTOM_CONFIG_DIR = Boolean(process.env.ANTIGRAVITY_CONFIG_DIR);
+const GEMINI_CONFIG_DIR = IS_CUSTOM_CONFIG_DIR
   ? path.resolve(process.env.ANTIGRAVITY_CONFIG_DIR)
   : path.join(os.homedir(), '.gemini', 'config');
 
 const PLUGIN_DEST_DIR = path.join(GEMINI_CONFIG_DIR, 'plugins', PLUGIN_ID);
+const HUD_DEST_DIR = path.join(PLUGIN_DEST_DIR, 'hud');
 const SIDECAR_DEST_DIR = path.join(PLUGIN_DEST_DIR, 'sidecars', 'neko-cockpit');
 const ASSETS_DEST_DIR = path.join(PLUGIN_DEST_DIR, 'assets');
 const SKILL_DEST_DIR = path.join(PLUGIN_DEST_DIR, 'skills', PLUGIN_ID);
@@ -31,7 +33,10 @@ function resolveNodeExecutable() {
 }
 
 function resolveAntigravityResourcesDir(explicitDir) {
-  if (explicitDir && fs.existsSync(path.join(explicitDir, 'app.asar'))) return explicitDir;
+  if (explicitDir) {
+    const resolved = path.resolve(explicitDir);
+    return fs.existsSync(path.join(resolved, 'app.asar')) ? resolved : '';
+  }
   const candidates = [];
   if (process.platform === 'win32') {
     const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -75,12 +80,25 @@ function killAntigravityWindows() {
   } catch {}
 }
 
-function relaunchAntigravityWindows(resourcesDir) {
+function relaunchAntigravityWindows(resourcesDir, options = {}) {
   if (process.platform !== 'win32' || !resourcesDir) return;
   const exe = path.join(path.dirname(resourcesDir), 'Antigravity.exe');
   if (!fs.existsSync(exe)) return;
+  let shouldIncludeCdpArg = options.withCdp !== false;
+  if (shouldIncludeCdpArg) {
+    try {
+      const prefsPath = path.join(PLUGIN_DEST_DIR, 'hud_prefs.json');
+      if (fs.existsSync(prefsPath)) {
+        const prefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+        if (prefs && prefs.cdpInjectionEnabled === false) {
+          shouldIncludeCdpArg = false;
+        }
+      }
+    } catch {}
+  }
+  const launchArgs = shouldIncludeCdpArg ? ['--remote-debugging-port=0'] : [];
   try {
-    const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = spawn(exe, launchArgs, { detached: true, stdio: 'ignore', windowsHide: false });
     child.unref();
   } catch {}
 }
@@ -91,12 +109,65 @@ function stripHudMarkers(text) {
   return String(text || '').replace(re, '').trimEnd();
 }
 
+function sleepSync(ms) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  } catch {
+    const end = Date.now() + waitMs;
+    while (Date.now() < end) {}
+  }
+}
+
+function removeDirWithRetrySync(targetDir, { maxAttempts = 8, delayMs = 250, onRetry = null } = {}) {
+  if (!fs.existsSync(targetDir)) return { removed: true, attempts: 0 };
+
+  // Remove manifest files first so Antigravity does not respawn the always-on Sidecar during deletion
+  for (const rel of [path.join('sidecars', 'neko-cockpit', 'sidecar.json'), 'plugin.json']) {
+    try {
+      const fp = path.join(targetDir, rel);
+      if (fs.existsSync(fp)) fs.rmSync(fp, { force: true });
+    } catch {}
+  }
+
+  let lastErr = null;
+  const retryableCodes = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES']);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      return { removed: true, attempts: attempt };
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.code;
+      if (!retryableCodes.has(code) || attempt >= maxAttempts) {
+        throw err;
+      }
+      if (typeof onRetry === 'function') {
+        try { onRetry(attempt, err); } catch {}
+      }
+      sleepSync(delayMs);
+    }
+  }
+  throw lastErr || new Error(`Failed to remove directory: ${targetDir}`);
+}
+
 function restartRunningSidecarServer() {
   const killedPids = new Set();
   const ptrCandidates = [
-    path.join(PLUGIN_DEST_DIR, 'runtime_server.json'),
-    path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', PLUGIN_ID, 'neko-cockpit', 'data', 'server_info.json')
+    path.join(PLUGIN_DEST_DIR, 'runtime_server.json')
   ];
+  if (!IS_CUSTOM_CONFIG_DIR) {
+    if (process.env.ANTIGRAVITY_APP_DATA_DIR) {
+      ptrCandidates.push(
+        path.join(path.resolve(process.env.ANTIGRAVITY_APP_DATA_DIR), 'sidecar_data', PLUGIN_ID, 'neko-cockpit', 'data', 'server_info.json')
+      );
+    } else {
+      ptrCandidates.push(
+        path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', PLUGIN_ID, 'neko-cockpit', 'data', 'server_info.json')
+      );
+    }
+  }
   for (const fp of ptrCandidates) {
     try {
       if (!fs.existsSync(fp)) continue;
@@ -112,6 +183,7 @@ function restartRunningSidecarServer() {
 
 function installSidecarPlugin() {
   const nodeBin = resolveNodeExecutable();
+  fs.mkdirSync(HUD_DEST_DIR, { recursive: true });
   fs.mkdirSync(SIDECAR_DEST_DIR, { recursive: true });
   fs.mkdirSync(ASSETS_DEST_DIR, { recursive: true });
   fs.mkdirSync(SKILL_DEST_DIR, { recursive: true });
@@ -119,6 +191,13 @@ function installSidecarPlugin() {
   fs.copyFileSync(path.join(REPO_ROOT, 'plugin.json'), path.join(PLUGIN_DEST_DIR, 'plugin.json'));
   if (fs.existsSync(path.join(REPO_ROOT, 'README.md'))) {
     fs.copyFileSync(path.join(REPO_ROOT, 'README.md'), path.join(PLUGIN_DEST_DIR, 'README.md'));
+  }
+
+  for (const filename of ['main_bridge.js', 'preload_hud.js']) {
+    const src = path.join(REPO_ROOT, 'hud', filename);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(HUD_DEST_DIR, filename));
+    }
   }
 
   for (const f of ['logo.png']) {
@@ -201,22 +280,37 @@ function installSidecarPlugin() {
     'utf8'
   );
 
-  for (const filename of ['server.cjs', 'ui.html']) {
+  for (const filename of ['server.cjs', 'ui.html', 'hud_host_bridge.cjs', 'cdp_injector.cjs']) {
     fs.copyFileSync(
       path.join(REPO_ROOT, 'sidecars', 'neko-cockpit', filename),
       path.join(SIDECAR_DEST_DIR, filename)
     );
   }
 
+  // Keep market-cloned CLI scripts in sync when PLUGIN_DEST_DIR already contains setup.cjs
+  if (path.resolve(PLUGIN_DEST_DIR) !== path.resolve(REPO_ROOT) && fs.existsSync(path.join(PLUGIN_DEST_DIR, 'setup.cjs'))) {
+    try {
+      fs.copyFileSync(path.join(REPO_ROOT, 'setup.cjs'), path.join(PLUGIN_DEST_DIR, 'setup.cjs'));
+      const asarPatcherSrc = path.join(REPO_ROOT, 'src', 'asar_patcher.js');
+      if (fs.existsSync(asarPatcherSrc)) {
+        fs.mkdirSync(path.join(PLUGIN_DEST_DIR, 'src'), { recursive: true });
+        fs.copyFileSync(asarPatcherSrc, path.join(PLUGIN_DEST_DIR, 'src', 'asar_patcher.js'));
+      }
+    } catch {}
+  }
+
   // Keep existing ag-plugin-hub cached copy in sync (never creates .ag-plugin-hub if absent)
-  const hubPluginDir = path.join(os.homedir(), '.ag-plugin-hub', 'plugins', PLUGIN_ID);
-  if (fs.existsSync(hubPluginDir)) {
+  const hubHome = process.env.AG_PLUGIN_HUB_HOME || (IS_CUSTOM_CONFIG_DIR ? '' : path.join(os.homedir(), '.ag-plugin-hub'));
+  const hubPluginDir = hubHome ? path.join(hubHome, 'plugins', PLUGIN_ID) : '';
+  if (hubPluginDir && fs.existsSync(hubPluginDir)) {
     const syncPairs = [
       ['plugin.json', 'plugin.json'],
       [path.join('hud', 'main_bridge.js'), path.join('hud', 'main_bridge.js')],
       [path.join('hud', 'preload_hud.js'), path.join('hud', 'preload_hud.js')],
       [path.join('sidecars', 'neko-cockpit', 'server.cjs'), path.join('sidecars', 'neko-cockpit', 'server.cjs')],
-      [path.join('sidecars', 'neko-cockpit', 'ui.html'), path.join('sidecars', 'neko-cockpit', 'ui.html')]
+      [path.join('sidecars', 'neko-cockpit', 'ui.html'), path.join('sidecars', 'neko-cockpit', 'ui.html')],
+      [path.join('sidecars', 'neko-cockpit', 'hud_host_bridge.cjs'), path.join('sidecars', 'neko-cockpit', 'hud_host_bridge.cjs')],
+      [path.join('sidecars', 'neko-cockpit', 'cdp_injector.cjs'), path.join('sidecars', 'neko-cockpit', 'cdp_injector.cjs')]
     ];
     let syncedCount = 0;
     for (const [srcRel, destRel] of syncPairs) {
@@ -269,7 +363,7 @@ function buildPatchedAsar(resourcesDir, stripOnly = false) {
   try {
     const sourceCopy = path.join(buildDir, 'source.asar');
     fs.copyFileSync(asarPath, sourceCopy);
-    if (!fs.existsSync(nekoBakPath) && !fs.existsSync(zhBakPath)) {
+    if (!stripOnly && !fs.existsSync(nekoBakPath) && !fs.existsSync(zhBakPath)) {
       fs.copyFileSync(asarPath, nekoBakPath);
     }
     const candidatePath = path.join(buildDir, 'candidate.asar');
@@ -316,15 +410,6 @@ function buildPatchedAsar(resourcesDir, stripOnly = false) {
     try {
       fs.rmSync(buildDir, { recursive: true, force: true });
     } catch {}
-  }
-}
-
-function sleepSync(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {}
   }
 }
 
@@ -415,12 +500,122 @@ function checkAsarStatus(resourcesDir) {
   return out;
 }
 
-function checkStatus(resourcesDir) {
+function buildCdpInjectorForSetup() {
+  const { HudHostBridge } = require('./sidecars/neko-cockpit/hud_host_bridge.cjs');
+  const { CdpHudInjector } = require('./sidecars/neko-cockpit/cdp_injector.cjs');
+  const bridge = new HudHostBridge({ pluginDir: PLUGIN_DEST_DIR, syncBundledAssets: false });
+  const cdpOpts = {
+    pluginDir: PLUGIN_DEST_DIR,
+    hudBridge: bridge,
+    pollIntervalMs: 60000
+  };
+  if (process.env.ANTIGRAVITY_DEVTOOLS_ACTIVE_PORT_FILE) {
+    cdpOpts.devToolsActivePortPaths = [path.resolve(process.env.ANTIGRAVITY_DEVTOOLS_ACTIVE_PORT_FILE)];
+    cdpOpts.processPortScanner = async () => [];
+  }
+  if (process.env.ANTIGRAVITY_SHORTCUT_DIRS) {
+    cdpOpts.shortcutDirs = process.env.ANTIGRAVITY_SHORTCUT_DIRS.split(path.delimiter).filter(Boolean);
+  } else if (IS_CUSTOM_CONFIG_DIR) {
+    cdpOpts.shortcutDirs = [path.join(PLUGIN_DEST_DIR, '_isolated_shortcuts')];
+  }
+  return { bridge, injector: new CdpHudInjector(cdpOpts) };
+}
+
+async function inspectCdpRuntimeStatus() {
+  const { cdpHttpGetJson, selectHostPageTargets } = require('./sidecars/neko-cockpit/cdp_injector.cjs');
+  const { bridge, injector } = buildCdpInjectorForSetup();
+  let prefs = { cdpInjectionEnabled: true, cdpAutoPatchShortcuts: true };
+  if (fs.existsSync(PLUGIN_DEST_DIR)) {
+    try {
+      prefs = bridge.loadPrefs();
+    } catch {}
+  }
+  const hudScriptsInstalled =
+    fs.existsSync(path.join(HUD_DEST_DIR, 'preload_hud.js')) &&
+    fs.existsSync(path.join(HUD_DEST_DIR, 'main_bridge.js')) &&
+    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'hud_host_bridge.cjs')) &&
+    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'cdp_injector.cjs'));
+
+  let sidecarPort = null;
+  try {
+    const ptrPath = path.join(PLUGIN_DEST_DIR, 'runtime_server.json');
+    if (fs.existsSync(ptrPath)) {
+      const info = JSON.parse(fs.readFileSync(ptrPath, 'utf8'));
+      const p = Number(info && info.port);
+      if (Number.isInteger(p) && p > 0) sidecarPort = p;
+    }
+  } catch {}
+
+  let activePort = null;
+  let portSource = '';
+  let fallbackPort = null;
+  let fallbackSource = '';
+  try {
+    const allowScan = !process.env.ANTIGRAVITY_DEVTOOLS_ACTIVE_PORT_FILE;
+    const candidates = await injector.discoverCdpPorts({ allowProcessScan: allowScan });
+    const excludedPorts = sidecarPort ? [sidecarPort] : [];
+    for (const cand of candidates) {
+      if (sidecarPort && cand.port === sidecarPort) continue;
+      try {
+        const list = await cdpHttpGetJson({
+          host: '127.0.0.1',
+          port: cand.port,
+          path: '/json/list',
+          timeoutMs: 1000
+        });
+        if (!Array.isArray(list)) continue;
+        const pageTargets = selectHostPageTargets(list, cand.port, excludedPorts);
+        if (pageTargets.length > 0) {
+          activePort = cand.port;
+          portSource = cand.source || 'detected';
+          break;
+        }
+        if (
+          fallbackPort === null &&
+          cand.source !== 'memory_cache' &&
+          cand.source !== 'disk_cache'
+        ) {
+          fallbackPort = cand.port;
+          fallbackSource = cand.source || 'detected';
+        }
+      } catch {}
+    }
+    if (activePort === null && fallbackPort !== null) {
+      activePort = fallbackPort;
+      portSource = fallbackSource;
+    }
+  } catch {}
+
+  let shortcutReport = null;
+  try {
+    shortcutReport = await injector.ensureCdpLaunchShortcuts({ dryRun: true });
+  } catch {}
+  const shortcutReady = Boolean(
+    shortcutReport && ((shortcutReport.alreadyOk || 0) > 0 || (shortcutReport.patched || 0) > 0)
+  );
+
+  return {
+    cdpInjectionEnabled: prefs.cdpInjectionEnabled !== false,
+    cdpAutoPatchShortcuts: prefs.cdpAutoPatchShortcuts !== false,
+    hudScriptsInstalled,
+    activePort,
+    portSource,
+    shortcutReady,
+    shortcutReport
+  };
+}
+
+async function checkStatus(resourcesDir) {
   const pluginOk = fs.existsSync(path.join(PLUGIN_DEST_DIR, 'plugin.json'));
+  const hudOk =
+    fs.existsSync(path.join(HUD_DEST_DIR, 'preload_hud.js')) &&
+    fs.existsSync(path.join(HUD_DEST_DIR, 'main_bridge.js'));
   const sidecarOk =
     fs.existsSync(path.join(SIDECAR_DEST_DIR, 'sidecar.json')) &&
     fs.existsSync(path.join(SIDECAR_DEST_DIR, 'server.cjs')) &&
-    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'ui.html'));
+    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'ui.html')) &&
+    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'hud_host_bridge.cjs')) &&
+    fs.existsSync(path.join(SIDECAR_DEST_DIR, 'cdp_injector.cjs'));
   const assetsOk =
     fs.existsSync(path.join(ASSETS_DEST_DIR, 'logo.png')) &&
     fs.existsSync(path.join(ASSETS_DEST_DIR, 'frames', 'idle.webp')) &&
@@ -438,27 +633,67 @@ function checkStatus(resourcesDir) {
     fs.existsSync(path.join(ASSETS_DEST_DIR, 'sounds', 'review_alert.wav'));
   const skillOk = fs.existsSync(path.join(SKILL_DEST_DIR, 'SKILL.md'));
   const asarStatus = checkAsarStatus(resourcesDir);
+  const cdpStatus = await inspectCdpRuntimeStatus();
 
   const report = {
     platform: process.platform,
     configDir: GEMINI_CONFIG_DIR,
     pluginInstalled: pluginOk,
+    hudInstalled: hudOk,
     sidecarInstalled: sidecarOk,
     assetsInstalled: assetsOk,
     skillInstalled: skillOk,
+    cdpStatus,
     asarStatus
   };
   console.log(JSON.stringify(report, null, 2));
-  if (!pluginOk || !sidecarOk || !assetsOk || !skillOk) process.exitCode = 1;
+  if (!pluginOk || !hudOk || !sidecarOk || !assetsOk || !skillOk) process.exitCode = 1;
 }
 
 async function runDoctor(args, resourcesDir) {
   const { AgyCockpitServer } = require('./sidecars/neko-cockpit/server.cjs');
-  const localSrv = new AgyCockpitServer();
+  const srvOpts = {
+    pluginDir: PLUGIN_DEST_DIR,
+    cdpInjector: false
+  };
+  if (process.env.ANTIGRAVITY_APP_DATA_DIR) {
+    srvOpts.appDataDir = path.resolve(process.env.ANTIGRAVITY_APP_DATA_DIR);
+  }
+  if (IS_CUSTOM_CONFIG_DIR) {
+    srvOpts.projectsDir = path.join(GEMINI_CONFIG_DIR, 'projects');
+  }
+  const localSrv = new AgyCockpitServer(srvOpts);
   localSrv.refreshProjectsRegistry(true);
   localSrv.refreshIndex({ force: true });
   const diag = await localSrv.runDiagnostics({ refresh: true, offlineMode: true });
   const asarStatus = checkAsarStatus(resourcesDir);
+  const cdpStatus = await inspectCdpRuntimeStatus();
+
+  let hudBridgeStatus = 'fail';
+  let hudBridgeDetail = 'ASAR bridge not installed yet and CDP dynamic injection is disabled.';
+  if (asarStatus.hudMainPatched && asarStatus.hudPreloadPatched) {
+    hudBridgeStatus = 'pass';
+    hudBridgeDetail = `Patched inside app.asar (AG_ZH intact: ${asarStatus.zhLocalizationIntact})`;
+  } else if (asarStatus.hubBootstrapPatched && asarStatus.hubPluginActive) {
+    hudBridgeStatus = 'pass';
+    hudBridgeDetail = 'Active via ag-plugin-hub runtime (app.asar hub bootstrap intact)';
+  } else if (cdpStatus.cdpInjectionEnabled) {
+    if (!cdpStatus.hudScriptsInstalled) {
+      hudBridgeStatus = 'fail';
+      hudBridgeDetail = 'CDP dynamic injection enabled, but hud/preload_hud.js or cdp_injector.cjs is missing in plugin directory. Run `node setup.cjs --cdp`.';
+    } else if (cdpStatus.activePort) {
+      hudBridgeStatus = 'pass';
+      hudBridgeDetail = `Active via CDP dynamic injection (127.0.0.1:${cdpStatus.activePort}, source=${cdpStatus.portSource}; update-proof without app.asar patch).`;
+    } else {
+      hudBridgeStatus = 'warn';
+      hudBridgeDetail = cdpStatus.shortcutReady
+        ? 'CDP dynamic injection enabled & launch shortcuts ready, awaiting client relaunch via shortcut to open CDP port.'
+        : 'CDP dynamic injection enabled, awaiting --remote-debugging-port=0 launch (run `node setup.cjs --cdp` or repair shortcuts in sidebar, then relaunch Antigravity once).';
+    }
+  } else if (asarStatus.stagedReady) {
+    hudBridgeStatus = 'warn';
+    hudBridgeDetail = 'Candidate ASAR staged; run 双击安装观察窗补丁.bat while Antigravity is closed to apply.';
+  }
 
   const contracts = [
     {
@@ -466,7 +701,10 @@ async function runDoctor(args, resourcesDir) {
       title: 'Antigravity Observer & Gemini Catgirl Widget Assets Sync',
       status:
         fs.existsSync(path.join(PLUGIN_DEST_DIR, 'plugin.json')) &&
+        fs.existsSync(path.join(HUD_DEST_DIR, 'preload_hud.js')) &&
         fs.existsSync(path.join(SIDECAR_DEST_DIR, 'server.cjs')) &&
+        fs.existsSync(path.join(SIDECAR_DEST_DIR, 'hud_host_bridge.cjs')) &&
+        fs.existsSync(path.join(SIDECAR_DEST_DIR, 'cdp_injector.cjs')) &&
         fs.existsSync(path.join(ASSETS_DEST_DIR, 'logo.png')) &&
         fs.existsSync(path.join(ASSETS_DEST_DIR, 'frames', 'idle.webp')) &&
         fs.existsSync(path.join(ASSETS_DEST_DIR, 'frames', 'wait.webp')) &&
@@ -480,18 +718,9 @@ async function runDoctor(args, resourcesDir) {
     },
     {
       id: 'neko_window_hud_patch',
-      title: 'In-Window Context Observer & Input Stats Bar ASAR Bridge',
-      status:
-        (asarStatus.hudMainPatched && asarStatus.hudPreloadPatched) || (asarStatus.hubBootstrapPatched && asarStatus.hubPluginActive)
-          ? 'pass'
-          : (asarStatus.stagedReady ? 'warn' : 'fail'),
-      detail: asarStatus.hudMainPatched && asarStatus.hudPreloadPatched
-        ? `Patched inside app.asar (AG_ZH intact: ${asarStatus.zhLocalizationIntact})`
-        : (asarStatus.hubBootstrapPatched && asarStatus.hubPluginActive
-            ? 'Active via ag-plugin-hub runtime (app.asar hub bootstrap intact)'
-            : (asarStatus.stagedReady
-                ? 'Candidate ASAR staged; run 双击安装观察窗补丁.bat while Antigravity is closed to apply.'
-                : 'ASAR bridge not installed yet.'))
+      title: 'In-Window Context Observer & Input Stats Bar Bridge (CDP / ASAR)',
+      status: hudBridgeStatus,
+      detail: hudBridgeDetail
     },
     ...(diag.contracts || [])
   ];
@@ -518,7 +747,7 @@ async function main() {
   const resourcesDir = resolveAntigravityResourcesDir(explicitDir);
 
   if (args.includes('--check')) {
-    checkStatus(resourcesDir);
+    await checkStatus(resourcesDir);
     return;
   }
 
@@ -527,18 +756,101 @@ async function main() {
     return;
   }
 
-  if (args.includes('--uninstall')) {
-    restartRunningSidecarServer();
-    if (fs.existsSync(PLUGIN_DEST_DIR)) {
-      fs.rmSync(PLUGIN_DEST_DIR, { recursive: true, force: true });
+  if (args.includes('--cdp')) {
+    const sidecarRes = installSidecarPlugin();
+    const { bridge, injector } = buildCdpInjectorForSetup();
+    bridge.savePrefs({ cdpInjectionEnabled: true });
+    let shortcutReport = null;
+    try {
+      shortcutReport = await injector.ensureCdpLaunchShortcuts({ force: true });
+    } catch (err) {
+      shortcutReport = { ok: false, error: err && err.message ? err.message : String(err) };
     }
+    const cdpStatus = await inspectCdpRuntimeStatus();
+    console.log('[gemini-neko-cockpit] CDP dynamic injection mode installed (no app.asar modification):', sidecarRes.pluginDir);
+    console.log('  Sidecar pill: [反重力观察窗](sidecar://gemini-neko-cockpit/neko-cockpit/ui.html)');
+    if (shortcutReport) {
+      if (shortcutReport.guidance) {
+        console.log('  Shortcuts:', shortcutReport.guidance);
+      } else if (shortcutReport.error) {
+        console.log('  Shortcuts check warning:', shortcutReport.error);
+      } else {
+        console.log(
+          `  Shortcuts checked=${shortcutReport.checked || 0}, patched=${shortcutReport.patched || 0}, alreadyOk=${shortcutReport.alreadyOk || 0}`
+        );
+      }
+    }
+    if (cdpStatus.activePort) {
+      console.log(`  Active CDP port detected on 127.0.0.1:${cdpStatus.activePort} (${cdpStatus.portSource}) — Sidecar will inject HUD automatically without restarting Antigravity!`);
+    } else {
+      console.log('  No active CDP port detected on the running Antigravity instance yet; close and reopen Antigravity once via its Start Menu / Desktop / Taskbar shortcut to activate CDP dynamic injection.');
+    }
+    return;
+  }
+
+  if (args.includes('--uninstall')) {
+    // 1. Hot-dispose live CDP-injected HUD inside running Antigravity windows
+    let injector = null;
+    try {
+      ({ injector } = buildCdpInjectorForSetup());
+      const disposeRes = await Promise.race([
+        injector.disposeAllInjectedTargets(),
+        new Promise((resolve) => {
+          const t = setTimeout(() => resolve({ disposedCount: 0, timedOut: true }), 4000);
+          t.unref?.();
+        })
+      ]);
+      console.log('[gemini-neko-cockpit] Uninstall CDP HUD dispose:', disposeRes);
+    } catch (err) {
+      console.log('[gemini-neko-cockpit] Uninstall CDP HUD dispose warning:', err && err.message ? err.message : String(err));
+    }
+
+    // 2. Revert only plugin-added --remote-debugging-port=0 flags on launch shortcuts
+    if (injector) {
+      try {
+        const revertRes = await injector.revertCdpLaunchShortcuts();
+        console.log('[gemini-neko-cockpit] Uninstall shortcut revert:', {
+          platform: revertRes.platform,
+          checked: revertRes.checked || 0,
+          reverted: revertRes.reverted || 0,
+          alreadyClean: revertRes.alreadyClean || 0
+        });
+      } catch (err) {
+        console.log('[gemini-neko-cockpit] Uninstall shortcut revert warning:', err && err.message ? err.message : String(err));
+      }
+    }
+
+    // 3. Stop Sidecar and delete plugin directory with retry to avoid Windows EBUSY/respawn races
+    if (fs.existsSync(PLUGIN_DEST_DIR)) {
+      for (const rel of [path.join('sidecars', 'neko-cockpit', 'sidecar.json'), 'plugin.json']) {
+        try { fs.rmSync(path.join(PLUGIN_DEST_DIR, rel), { force: true }); } catch {}
+      }
+    }
+    restartRunningSidecarServer();
+    sleepSync(200);
+    if (fs.existsSync(PLUGIN_DEST_DIR)) {
+      const rmRes = removeDirWithRetrySync(PLUGIN_DEST_DIR, {
+        maxAttempts: 8,
+        delayMs: 250,
+        onRetry: () => restartRunningSidecarServer()
+      });
+      console.log('[gemini-neko-cockpit] Uninstall plugin dir removed:', rmRes);
+    }
+
+    // 4. Clean legacy ASAR patch only when app.asar actually contains HUD markers
     if (resourcesDir && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
-      const res = buildPatchedAsar(resourcesDir, true);
-      if (res.ok) {
-        const allowKill = args.includes('--kill');
-        const swap = trySwapStagedAsar(res.asarPath, res.stagedPath, allowKill);
-        console.log('[gemini-neko-cockpit] Uninstall ASAR swap:', swap);
-        if (swap.applied && args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir);
+      const asarSt = checkAsarStatus(resourcesDir);
+      if (asarSt.stagedReady) {
+        try { fs.rmSync(path.join(resourcesDir, 'app.asar.neko-staged'), { force: true }); } catch {}
+      }
+      if (asarSt.hudMainPatched || asarSt.hudPreloadPatched) {
+        const res = buildPatchedAsar(resourcesDir, true);
+        if (res.ok) {
+          const allowKill = args.includes('--kill');
+          const swap = trySwapStagedAsar(res.asarPath, res.stagedPath, allowKill);
+          console.log('[gemini-neko-cockpit] Uninstall ASAR swap:', swap);
+          if (swap.applied && args.includes('--relaunch')) relaunchAntigravityWindows(resourcesDir, { withCdp: false });
+        }
       }
     }
     console.log('[gemini-neko-cockpit] Uninstalled cleanly.');

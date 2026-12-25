@@ -159,6 +159,286 @@
       background: var(--secondary, rgba(255, 255, 255, 0.04));
     }
 
+    .cdp-hud-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: transparent;
+      color: var(--muted-foreground, #888888);
+      border: 1px solid transparent;
+      border-radius: 5px;
+      padding: 3px 7px;
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: color 0.12s, border-color 0.12s, background 0.12s;
+    }
+
+    .cdp-hud-pill:hover {
+      color: var(--foreground, #ededed);
+      border-color: var(--border, rgba(255, 255, 255, 0.09));
+      background: var(--secondary, rgba(255, 255, 255, 0.04));
+    }
+
+    .cdp-pill-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: #71717a;
+    }
+
+    .cdp-hud-pill.is-active {
+      color: var(--foreground, #ededed);
+    }
+
+    .cdp-hud-pill.is-active .cdp-pill-dot {
+      background: #10b981;
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.55);
+    }
+
+    .cdp-hud-pill.is-asar {
+      color: var(--foreground, #ededed);
+    }
+
+    .cdp-hud-pill.is-asar .cdp-pill-dot {
+      background: #8b5cf6;
+      box-shadow: 0 0 6px rgba(139, 92, 246, 0.55);
+    }
+
+    .cdp-hud-pill.is-pending {
+      color: #fbbf24;
+    }
+
+    .cdp-hud-pill.is-pending .cdp-pill-dot {
+      background: #f59e0b;
+      box-shadow: 0 0 6px rgba(245, 158, 11, 0.55);
+    }
+
+    .cdp-hud-pill.is-off .cdp-pill-dot {
+      background: #71717a;
+    }
+
+    .modal-card.cdp-modal-card {
+      max-width: 392px;
+    }
+
+    .cdp-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cdp-state-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+      color: var(--muted-foreground, #999999);
+      background: var(--background, #0a0a0a);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .cdp-state-badge.is-active {
+      color: #34d399;
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.12);
+    }
+
+    .cdp-state-badge.is-asar {
+      color: #a78bfa;
+      border-color: rgba(139, 92, 246, 0.35);
+      background: rgba(139, 92, 246, 0.12);
+    }
+
+    .cdp-state-badge.is-pending {
+      color: #fbbf24;
+      border-color: rgba(245, 158, 11, 0.38);
+      background: rgba(245, 158, 11, 0.12);
+    }
+
+    .cdp-status-box {
+      padding: 9px 10px;
+      border-radius: 7px;
+      background: var(--background, #0a0a0a);
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+    }
+
+    .cdp-kv-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cdp-kv-k {
+      color: var(--muted-foreground, #888888);
+      flex-shrink: 0;
+    }
+
+    .cdp-kv-v {
+      color: var(--foreground, #ededed);
+      text-align: right;
+      word-break: break-word;
+    }
+
+    .cdp-kv-v.mono {
+      font-size: 11.5px;
+    }
+
+    .cdp-relaunch-tip {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.34);
+      color: #fbbf24;
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+
+    .cdp-toggle-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .cdp-toggle-card {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 10px;
+      border-radius: 7px;
+      background: var(--background, #0a0a0a);
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+    }
+
+    .cdp-toggle-info {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .cdp-toggle-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--foreground, #ededed);
+    }
+
+    .cdp-toggle-sub {
+      font-size: 11px;
+      line-height: 1.42;
+      color: var(--muted-foreground, #888888);
+    }
+
+    .cdp-switch {
+      position: relative;
+      width: 34px;
+      height: 19px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(120, 120, 128, 0.28);
+      cursor: pointer;
+      flex-shrink: 0;
+      margin-top: 2px;
+      padding: 0;
+      transition: background 0.16s ease, border-color 0.16s ease, opacity 0.14s ease;
+    }
+
+    .cdp-switch::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #f4f4f5;
+      transition: transform 0.16s ease;
+    }
+
+    .cdp-switch.is-on {
+      background: #10b981;
+      border-color: rgba(16, 185, 129, 0.65);
+    }
+
+    .cdp-switch.is-on::after {
+      transform: translateX(15px);
+    }
+
+    .cdp-switch:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .cdp-repair-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .cdp-repair-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cdp-feedback {
+      padding: 6px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+      background: var(--background, #0a0a0a);
+      color: var(--muted-foreground, #999999);
+    }
+
+    .cdp-feedback.is-ok {
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.1);
+      color: #34d399;
+    }
+
+    .cdp-feedback.is-warn {
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.1);
+      color: #fbbf24;
+    }
+
+    .cdp-feedback.is-err {
+      border-color: rgba(239, 68, 68, 0.38);
+      background: rgba(239, 68, 68, 0.12);
+      color: #f87171;
+    }
+
+    .cdp-compare-box {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: rgba(128, 128, 128, 0.06);
+      border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+      font-size: 11px;
+      line-height: 1.48;
+      color: var(--muted-foreground, #888888);
+    }
+
+    .cdp-compare-box strong {
+      color: var(--foreground, #ededed);
+    }
+
     .quota-ring {
       width: 14px;
       height: 14px;
@@ -1920,6 +2200,7 @@
           <span class="brand-ws" id="active-workspace-indicator"></span>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="cdp-hud-pill" id="cdp-hud-pill" data-action="open-cdp-modal" style="display:none;"></button>
           <button class="quota-pill" id="quota-pill" data-action="open-quota-modal" style="display:none;"></button>
           <button class="ghost-btn update-btn" id="btn-update" style="display:none;" title="检查更新">
             <span class="update-dot" id="update-dot" style="display:none;"></span>
@@ -2052,6 +2333,9 @@
         dismissedDiagSig: initialDismissedDiagSig,
         pluginUpdate: null,
         pluginUpdating: false,
+        hudCdp: null,
+        cdpModalBusy: false,
+        cdpRepairFeedback: null,
         expandedDetails: new Map(),
         expandedSubagents: new Set(),
         expandedPromptKeys: new Set(),
@@ -2097,6 +2381,7 @@
       const btnUpdate = document.getElementById('btn-update');
       const updateDotEl = document.getElementById('update-dot');
       const btnUpdateLabelEl = document.getElementById('btn-update-label');
+      const cdpHudPillEl = document.getElementById('cdp-hud-pill');
       const quotaPillEl = document.getElementById('quota-pill');
       const modalBackdropEl = document.getElementById('modal-backdrop');
       const toastEl = document.getElementById('toast');
@@ -2218,6 +2503,19 @@
       function apiFetch(urlPath, options = {}) {
         if (window.sidecar && typeof window.sidecar.fetch === 'function') {
           return window.sidecar.fetch(urlPath, options);
+        }
+        const bootToken = (
+          (window.__ANTIGRAVITY_SIDECAR_CONFIG__ && window.__ANTIGRAVITY_SIDECAR_CONFIG__.token) ||
+          (window.__SIDECAR_BOOT__ && window.__SIDECAR_BOOT__.token) ||
+          new URLSearchParams(window.location.search).get('token') ||
+          ''
+        ).trim();
+        if (bootToken) {
+          const nextHeaders = { ...(options && options.headers ? options.headers : {}) };
+          if (!nextHeaders['X-Sidecar-Token'] && !nextHeaders['x-sidecar-token']) {
+            nextHeaders['X-Sidecar-Token'] = bootToken;
+          }
+          return fetch(urlPath, { ...options, headers: nextHeaders });
         }
         return fetch(urlPath, options);
       }
@@ -2542,6 +2840,291 @@
           if (data && Array.isArray(data.accountQuotas)) state.accountQuotas = data.accountQuotas;
           renderAll();
         } catch {}
+      }
+
+      function resolveCdpUiMeta(hudCdp) {
+        if (!hudCdp || typeof hudCdp !== 'object') return null;
+        const enabled = Boolean(hudCdp.cdpEnabled);
+        const st = String(hudCdp.state || '');
+        if (!enabled || st === 'disabled') {
+          return {
+            cls: 'is-off',
+            pillText: 'CDP 挂件: 关',
+            badgeText: '已关闭',
+            title: 'CDP 动态注入已关闭（仅依赖传统 app.asar 补丁） · 点击开启或配置'
+          };
+        }
+        if (st === 'active') {
+          return {
+            cls: 'is-active',
+            pillText: 'CDP 挂件: 已激活',
+            badgeText: 'CDP 已激活',
+            title: '主窗口猫娘挂件已通过 CDP 动态注入激活' + (hudCdp.port ? ' (端口 ' + hudCdp.port + ')' : '') + ' · 点击配置'
+          };
+        }
+        if (st === 'yielded_to_asar') {
+          return {
+            cls: 'is-asar',
+            pillText: 'ASAR 挂件生效中',
+            badgeText: '原生 ASAR 生效中',
+            title: '检测到 app.asar 原生补丁生效中，CDP 已静默避让（客户端更新后自动无缝接管） · 点击配置'
+          };
+        }
+        if (st === 'waiting_for_window') {
+          return {
+            cls: 'is-pending',
+            pillText: 'CDP 等待主窗口',
+            badgeText: '等待主窗口',
+            title: (hudCdp.detail || '已连接 CDP 调试端口，等待主窗口就绪') + ' · 点击查看详情'
+          };
+        }
+        return {
+          cls: 'is-pending',
+          pillText: 'CDP 待重启激活',
+          badgeText: st === 'error' ? '连接异常' : '待重启客户端',
+          title: (hudCdp.detail || '已启用 CDP 动态注入，等待客户端调试端口就绪') + ' · 点击查看详情或修复快捷方式'
+        };
+      }
+
+      function renderCdpHudPill() {
+        if (!cdpHudPillEl) return;
+        const meta = resolveCdpUiMeta(state.hudCdp);
+        if (!meta) {
+          if (cdpHudPillEl.style.display !== 'none') {
+            cdpHudPillEl.style.display = 'none';
+            cdpHudPillEl.innerHTML = '';
+          }
+          return;
+        }
+        const nextClass = 'cdp-hud-pill ' + meta.cls;
+        if (cdpHudPillEl.className !== nextClass) {
+          cdpHudPillEl.className = nextClass;
+        }
+        const html = '<span class="cdp-pill-dot" aria-hidden="true"></span><span>' + escapeHtml(meta.pillText) + '</span>';
+        if (cdpHudPillEl.innerHTML !== html) {
+          cdpHudPillEl.innerHTML = html;
+        }
+        if (cdpHudPillEl.title !== meta.title) {
+          cdpHudPillEl.title = meta.title;
+          cdpHudPillEl.setAttribute('aria-label', meta.pillText + ' · ' + meta.title);
+        }
+        if (cdpHudPillEl.style.display === 'none') {
+          cdpHudPillEl.style.display = '';
+        }
+      }
+
+      function isCdpModalOpen() {
+        return Boolean(
+          modalBackdropEl &&
+          modalBackdropEl.classList.contains('open') &&
+          modalBackdropEl.querySelector('.cdp-modal-card')
+        );
+      }
+
+      function renderCdpModalHtml() {
+        const hudCdp = state.hudCdp || {
+          cdpEnabled: true,
+          autoPatchShortcuts: true,
+          state: 'injector_not_started',
+          mode: 'pending',
+          port: null,
+          injectedTargets: 0,
+          yieldedTargets: 0,
+          detail: '正在同步 CDP 注入器状态…',
+          shortcutPatched: false
+        };
+        const meta = resolveCdpUiMeta(hudCdp) || { cls: 'is-off', badgeText: '未知' };
+        const enabled = Boolean(hudCdp.cdpEnabled);
+        const autoPatch = Boolean(hudCdp.autoPatchShortcuts);
+        const busy = Boolean(state.cdpModalBusy);
+        const portText = hudCdp.port
+          ? ('127.0.0.1:' + hudCdp.port)
+          : (hudCdp.state === 'yielded_to_asar'
+              ? '未开启（原生 ASAR 生效中）'
+              : (enabled ? '未检测到' : '未启用'));
+        let mountText = '未挂载';
+        if (hudCdp.state === 'active') {
+          mountText = 'CDP 已注入 ' + (Number(hudCdp.injectedTargets) || 1) + ' 个主窗口';
+        } else if (hudCdp.state === 'yielded_to_asar') {
+          const yieldedCount = Number(hudCdp.yieldedTargets) || 0;
+          mountText = yieldedCount > 0
+            ? ('原生 ASAR 生效中 (' + yieldedCount + ' 个窗口，CDP 静默就绪)')
+            : '原生 ASAR 补丁生效中（CDP 静默避让）';
+        } else if (!enabled) {
+          mountText = '仅依赖传统 app.asar 补丁';
+        } else if (hudCdp.state === 'waiting_for_window') {
+          mountText = '等待宿主主窗口就绪';
+        } else if (hudCdp.state === 'port_missing_need_relaunch') {
+          mountText = '等待客户端带调试参数重开';
+        }
+        const showRelaunchTip = enabled && hudCdp.state === 'port_missing_need_relaunch';
+        const fb = state.cdpRepairFeedback;
+        const fbHtml = fb && fb.text
+          ? '<div class="cdp-feedback ' + (fb.level || 'is-ok') + '" id="cdp-repair-feedback">' + escapeHtml(fb.text) + '</div>'
+          : '';
+        return (
+          '<div class="modal-card cdp-modal-card" role="dialog" aria-modal="true">' +
+            '<div class="cdp-modal-head">' +
+              '<div class="modal-title">🔌 主窗口注入模式设置</div>' +
+              '<span class="cdp-state-badge ' + meta.cls + '">' + escapeHtml(meta.badgeText) + '</span>' +
+            '</div>' +
+            '<div class="cdp-status-box">' +
+              '<div class="cdp-kv-row"><span class="cdp-kv-k">当前状态</span><span class="cdp-kv-v">' + escapeHtml(hudCdp.detail || meta.badgeText) + '</span></div>' +
+              '<div class="cdp-kv-row"><span class="cdp-kv-k">CDP 调试端口</span><span class="cdp-kv-v mono">' + escapeHtml(portText) + '</span></div>' +
+              '<div class="cdp-kv-row"><span class="cdp-kv-k">主窗口挂载</span><span class="cdp-kv-v">' + escapeHtml(mountText) + '</span></div>' +
+            '</div>' +
+            (showRelaunchTip
+              ? '<div class="cdp-relaunch-tip">当前 Antigravity 进程启动时未携带本地调试端口参数。请先点击下方「立即检测 / 修复快捷方式」，然后完全关闭客户端并通过快捷方式重新打开一次即可自动激活。</div>'
+              : '') +
+            '<div class="cdp-toggle-list">' +
+              '<div class="cdp-toggle-card">' +
+                '<div class="cdp-toggle-info">' +
+                  '<div class="cdp-toggle-title">⚡ 启用 CDP 动态注入模式（更新免跑 .bat）</div>' +
+                  '<div class="cdp-toggle-sub">客户端每次自动更新后无需重新运行补丁脚本，由 Sidecar 自动向主窗口注入猫娘挂件；关闭后将立即热卸载 CDP 挂件。</div>' +
+                '</div>' +
+                '<button type="button" class="cdp-switch' + (enabled ? ' is-on' : '') + '" role="switch" aria-checked="' + (enabled ? 'true' : 'false') + '" data-action="toggle-cdp-enabled"' + (busy ? ' disabled' : '') + ' title="切换 CDP 动态注入模式"></button>' +
+              '</div>' +
+              '<div class="cdp-toggle-card">' +
+                '<div class="cdp-toggle-info">' +
+                  '<div class="cdp-toggle-title">🔧 自动维护客户端快捷方式调试参数</div>' +
+                  '<div class="cdp-toggle-sub">自动检查桌面/开始菜单/任务栏快捷方式，补齐仅监听本机的 <code>--remote-debugging-port=0</code> 参数，防止更新覆盖快捷方式。</div>' +
+                '</div>' +
+                '<button type="button" class="cdp-switch' + (autoPatch ? ' is-on' : '') + '" role="switch" aria-checked="' + (autoPatch ? 'true' : 'false') + '" data-action="toggle-cdp-autopatch"' + (busy ? ' disabled' : '') + ' title="切换快捷方式自动维护"></button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="cdp-repair-row">' +
+              '<div class="cdp-repair-bar">' +
+                '<span class="cdp-toggle-sub">快捷方式缺失或客户端升级重置后可手动巡检：</span>' +
+                '<button type="button" class="btn-primary" style="flex-shrink:0;font-size:12px;padding:4px 10px;" data-action="repair-cdp-shortcuts"' + (busy ? ' disabled' : '') + '>' + (busy ? '检测中…' : '立即检测 / 修复快捷方式') + '</button>' +
+              '</div>' +
+              fbHtml +
+            '</div>' +
+            '<div class="cdp-compare-box">' +
+              '<div><strong>模式对比：</strong></div>' +
+              '<div>• <strong>CDP 动态注入（推荐）</strong>：不改写 <code>app.asar</code>，客户端升级后免维护自动生效。</div>' +
+              '<div>• <strong>传统 <code>双击安装观察窗补丁.bat</code></strong>：0 延迟冷启动；若两套同时存在，CDP 会自动静默退让给原生 ASAR 补丁，升级覆盖后自动无缝接管。</div>' +
+            '</div>' +
+            '<div class="modal-actions">' +
+              '<button class="btn-secondary" data-action="close-modal">关闭</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      function refreshCdpModal() {
+        if (!isCdpModalOpen()) return;
+        const html = renderCdpModalHtml();
+        if (modalBackdropEl.innerHTML !== html) {
+          modalBackdropEl.innerHTML = html;
+        }
+      }
+
+      function openCdpModal() {
+        if (!modalBackdropEl) return;
+        stopQuotaModalTimer();
+        state.activeContextModalConvId = null;
+        state.contextModalReqSeq += 1;
+        state.cdpRepairFeedback = null;
+        modalBackdropEl.innerHTML = renderCdpModalHtml();
+        modalBackdropEl.classList.add('open');
+        void fetchStatus(true);
+      }
+
+      async function updateCdpPrefsFromModal(patch) {
+        if (state.cdpModalBusy) return;
+        state.cdpModalBusy = true;
+        refreshCdpModal();
+        try {
+          const res = await apiFetch('/api/hud/prefs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch || {})
+          });
+          const saved = await res.json().catch(() => null);
+          if (!res.ok || !saved || typeof saved !== 'object') {
+            throw new Error((saved && saved.error) || ('HTTP ' + res.status));
+          }
+          if (state.hudCdp && typeof state.hudCdp === 'object') {
+            state.hudCdp = {
+              ...state.hudCdp,
+              cdpEnabled: saved.cdpInjectionEnabled !== false,
+              autoPatchShortcuts: saved.cdpAutoPatchShortcuts !== false
+            };
+          }
+          await fetchStatus(true);
+          renderCdpHudPill();
+          if (Object.prototype.hasOwnProperty.call(patch, 'cdpInjectionEnabled')) {
+            showToast(saved.cdpInjectionEnabled !== false ? '已开启 CDP 动态注入模式' : '已关闭 CDP 动态注入模式');
+          } else if (Object.prototype.hasOwnProperty.call(patch, 'cdpAutoPatchShortcuts')) {
+            showToast(saved.cdpAutoPatchShortcuts !== false ? '已开启快捷方式自动维护' : '已关闭快捷方式自动维护');
+          }
+        } catch (err) {
+          showToast('保存 CDP 设置失败: ' + (err && err.message ? err.message : '请求失败'));
+        } finally {
+          state.cdpModalBusy = false;
+          renderCdpHudPill();
+          refreshCdpModal();
+        }
+      }
+
+      async function handleRepairCdpShortcuts() {
+        if (state.cdpModalBusy) return;
+        state.cdpModalBusy = true;
+        state.cdpRepairFeedback = { level: 'is-warn', text: '正在扫描并修复 Antigravity 启动快捷方式…' };
+        refreshCdpModal();
+        try {
+          const res = await apiFetch('/api/hud/repair-shortcuts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+          const data = await res.json().catch(() => ({}));
+          if (data && data.hudCdp && typeof data.hudCdp === 'object') {
+            state.hudCdp = data.hudCdp;
+          }
+          if (!res.ok || data.ok === false) {
+            state.cdpRepairFeedback = {
+              level: 'is-err',
+              text: '检测失败：' + ((data && data.error) || ('HTTP ' + res.status))
+            };
+          } else if (data.guidance) {
+            state.cdpRepairFeedback = {
+              level: 'is-warn',
+              text: String(data.guidance)
+            };
+          } else {
+            const checked = Number(data.checked) || 0;
+            const patched = Number(data.patched) || 0;
+            const alreadyOk = Number(data.alreadyOk) || 0;
+            if (patched > 0) {
+              state.cdpRepairFeedback = {
+                level: 'is-ok',
+                text: '已完成扫描（共 ' + checked + ' 个）：新修补 ' + patched + ' 个快捷方式，' + alreadyOk + ' 个已就绪。重启客户端即可生效。'
+              };
+            } else if (alreadyOk > 0) {
+              state.cdpRepairFeedback = {
+                level: 'is-ok',
+                text: '已扫描 ' + checked + ' 个快捷方式，其中 ' + alreadyOk + ' 个已包含本地调试参数，无需修改。'
+              };
+            } else {
+              state.cdpRepairFeedback = {
+                level: 'is-warn',
+                text: '未在桌面/开始菜单/任务栏找到 Antigravity 快捷方式，可手动在启动参数中加入 --remote-debugging-port=0。'
+              };
+            }
+          }
+          renderCdpHudPill();
+          await fetchStatus(true);
+        } catch (err) {
+          state.cdpRepairFeedback = {
+            level: 'is-err',
+            text: '请求失败：' + (err && err.message ? err.message : '网络异常')
+          };
+        } finally {
+          state.cdpModalBusy = false;
+          renderCdpHudPill();
+          refreshCdpModal();
+        }
       }
 
       function isContextBreakdownModalOpen() {
@@ -4142,7 +4725,8 @@
           }
           syncCardDom(activeCardEl, pinnedCard, renderActiveCardHeader(pinnedCard, effectiveScope));
           activeWsIndicator.textContent = pinnedCard.workspaceName ? '· ' + pinnedCard.workspaceName : '';
-          if (!state.expandedDetails.has(pinnedCard.id) && !state.manuallyClosedDetails.has(pinnedCard.id)) {
+          const pinnedHasTranscript = (Number(pinnedCard.promptCount) || 0) > 0 || (Number(pinnedCard.totalTokens) || 0) > 0 || (Number(pinnedCard.lastActiveMs) || 0) > 0;
+          if (pinnedHasTranscript && !state.expandedDetails.has(pinnedCard.id) && !state.manuallyClosedDetails.has(pinnedCard.id)) {
             void toggleDetails(pinnedCard.id);
           }
           const historyTabEl = document.getElementById('history-tab-container');
@@ -4176,6 +4760,8 @@
         uiTraceSnapshot(effectiveScope);
         renderDiagnosticsSticky();
         renderPluginUpdateButton();
+        renderCdpHudPill();
+        refreshCdpModal();
         renderQuotaPill(pinnedCard);
         refreshQuotaModal();
         refreshContextBreakdownModalOnPoll();
@@ -4506,6 +5092,15 @@
             state.uiMtimeMs = data.uiMtimeMs;
           }
           state.traceEnabled = Boolean(data.traceEnabled);
+          if (data.hudCdp && typeof data.hudCdp === 'object') {
+            const prevCdpSig = JSON.stringify(state.hudCdp);
+            const nextCdpSig = JSON.stringify(data.hudCdp);
+            state.hudCdp = data.hudCdp;
+            if (prevCdpSig !== nextCdpSig) {
+              renderCdpHudPill();
+              refreshCdpModal();
+            }
+          }
           if (data.unchanged && !force && !queryChanged && !urlSimulateDiag) return;
 
           state.version = data.version || state.version;
@@ -4652,6 +5247,7 @@
           state.expandedDetails.set(convId, data);
         } catch {
           state.expandedDetails.delete(convId);
+          state.manuallyClosedDetails.add(convId);
           showToast('Failed to load conversation details');
         }
         renderAll();
@@ -5299,6 +5895,7 @@
         stopQuotaModalTimer();
         state.activeContextModalConvId = null;
         state.contextModalReqSeq += 1;
+        state.cdpRepairFeedback = null;
         modalBackdropEl.classList.remove('open');
         modalBackdropEl.innerHTML = '';
       }
@@ -5562,6 +6159,24 @@
         }
         if (action === 'open-quota-modal') {
           openQuotaModal();
+          return;
+        }
+        if (action === 'open-cdp-modal') {
+          openCdpModal();
+          return;
+        }
+        if (action === 'toggle-cdp-enabled') {
+          const curEnabled = state.hudCdp ? Boolean(state.hudCdp.cdpEnabled) : true;
+          updateCdpPrefsFromModal({ cdpInjectionEnabled: !curEnabled });
+          return;
+        }
+        if (action === 'toggle-cdp-autopatch') {
+          const curAuto = state.hudCdp ? Boolean(state.hudCdp.autoPatchShortcuts) : true;
+          updateCdpPrefsFromModal({ cdpAutoPatchShortcuts: !curAuto });
+          return;
+        }
+        if (action === 'repair-cdp-shortcuts') {
+          handleRepairCdpShortcuts();
           return;
         }
         if (action === 'forget-account') {

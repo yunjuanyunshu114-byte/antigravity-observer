@@ -15,6 +15,16 @@
 
 ## 📋 v1.5.2 版本特性总览
 
+### ⚡ 双运行模式并存：CDP 免补丁动态注入 & 传统 `app.asar` 补丁
+本插件同时提供两套主窗口挂载通道，**默认开启 CDP 免补丁动态注入模式**，同时 **100% 完整保留原有 `app.asar` 补丁模式**：
+- **模式一：⚡ CDP 动态注入模式（默认开启 · 客户端更新免维护）**：
+  - 不改写 Antigravity 客户端 `resources/app.asar`，由常驻 Sidecar（`cdp_injector.cjs`）通过纯 Node 原生 RFC 6455 WebSocket 连接仅监听本机回环（`127.0.0.1`）的调试端口，将同源 `hud/preload_hud.js` 安全注入真正的宿主工作台窗口（严格校验 `window.electronNative`，绝不误伤内置浏览器外站网页）；
+  - Sidecar 自动巡检并维护桌面/开始菜单/任务栏快捷方式的 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1` 参数（Windows / Linux 自动处理，macOS 提供安全启动指引），**客户端自动更新后无需重新运行 `.bat`**；
+  - 可在 **猫娘右键「⚙️ 挂件设置 → 🔌 主窗口注入模式」** 与 **侧边栏「Gemini 猫猫观察台」顶部状态胶囊** 双入口随时开关、查看实时端口/挂载态或一键检测修复快捷方式。
+- **模式二：📦 传统 `app.asar` 原生补丁模式（0 延迟冷启动）**：
+  - 完整保留 `双击安装观察窗补丁.bat`、`双击卸载观察窗补丁.bat` 与 `node setup.cjs --kill --relaunch` 链路；
+  - **自动互斥与无缝接管**：当检测到当前窗口已由 `app.asar` 补丁挂载猫娘时，CDP 注入器自动静默避让（`ASAR 挂件生效中`），绝不渲染双份挂件；一旦客户端自动更新覆盖了 `app.asar`，CDP 自动接管继续工作。
+
 ### ✨ v1.5.2 重点更新
 - **修复欢迎页/新对话/全页插件视图猫娘误贴左侧栏问题**：新增聊天输入区右侧几何不变量校验、隐藏/遮挡 `sidecar-iframe-slot` 与祖先透明度/可见性链检查，过滤空 `data-browser-hole` 与全页视图误判，并收窄过度宽泛的侧边栏选择器。
 - **修复 `ag-plugin-hub` 运行模式下原生 WCV 侧栏检测与弹窗层级保护**：`main_bridge.js` 支持从 `app.getAppPath()` / `require.main` 动态解析 Antigravity 原生 `utils`、`wcvBrowserRegistry`、`wcvZOrderController` 模块，并完善 `BaseWindow` 查找与 3 层 `clipView` 后台流式标签过滤。
@@ -134,21 +144,34 @@ cd antigravity-observer
 
 ### 第二步：执行安装
 
-#### 方式 1：Windows 一键双击安装（最推荐）
+#### 方式 1：⚡ CDP 动态注入模式一键安装（推荐 · 不改 `app.asar`、更新免重跑 `.bat`）
+无需关闭正在运行的 Antigravity 客户端，也无需修改 `resources/app.asar`：
+```bash
+node setup.cjs --cdp
+```
+该命令会自动完成：
+1. 部署 Sidecar、`hud/` 脚本、默认皮肤与音效资源至 `%USERPROFILE%\.gemini\config\plugins\gemini-neko-cockpit`（无损保留已有 `hud_prefs.json` 个人配置并开启 `cdpInjectionEnabled: true`）；
+2. 自动为桌面/开始菜单/任务栏快捷方式补齐仅监听本机回环的 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1` 参数；
+3. 若当前客户端已开启调试端口，Sidecar 将立即自动注入猫娘挂件；若为首次无参启动，只需通过快捷方式重启一次 Antigravity 即可永久生效。
+
+#### 方式 2：Windows 传统 `app.asar` 一键双击安装（0 延迟冷启动）
 进入解压或克隆后的文件夹，直接双击运行：
 ```text
 双击安装观察窗补丁.bat
 ```
 批处理脚本会自动执行以下全部操作：
 1. 关闭当前可能锁定 `app.asar` 的 Antigravity 进程（若正在运行）；
-2. 将 `plugin.json`、`sidecars/neko-cockpit/`、`assets/`（图标、2 套默认皮肤共 10 帧立绘、8 个音效）、`skills/` 等资源同步到 `%USERPROFILE%\.gemini\config\plugins\gemini-neko-cockpit`（若您此前保留过 `hud_prefs.json` 个人配置，会自动无损保留）；
+2. 将 `plugin.json`、`hud/`、`sidecars/neko-cockpit/`、`assets/`（图标、2 套默认皮肤共 10 帧立绘、8 个音效）、`skills/` 等资源同步到 `%USERPROFILE%\.gemini\config\plugins\gemini-neko-cockpit`（若您此前保留过 `hud_prefs.json` 个人配置，会自动无损保留）；
 3. 校验并通过 `src/asar_patcher.js` 安全重写 `app.asar` 末尾注入块（不破坏原有汉化与主体代码）；
 4. 自动重新启动 Antigravity。
 
-#### 方式 2：命令行安装（Windows / macOS / Linux 通用）
+#### 方式 3：命令行安装（Windows / macOS / Linux 通用）
 
 ```bash
-# 1. 标准安装：部署 Sidecar 资源 + 构建并尝试写入 app.asar
+# 1. CDP 免补丁动态注入模式（跳过 app.asar 修改与杀进程）
+node setup.cjs --cdp
+
+# 2. 传统标准安装：部署 Sidecar 资源 + 构建并尝试写入 app.asar
 node setup.cjs
 ```
 
@@ -180,7 +203,7 @@ node setup.cjs --check
 # 执行全部 10 项运行契约自检（检查资源同步、ASAR、Transcript/Annotations、Language Server RPC 等）
 node setup.cjs --doctor
 ```
-当 `node setup.cjs --check` 返回 `hudMainPatched: true`、`hudPreloadPatched: true` 且 `node setup.cjs --doctor` 显示 `10 passed, 0 warnings, 0 failed` 时，代表已完全安装就绪。
+当 `node setup.cjs --check` 显示 `pluginInstalled` / `hudInstalled` / `sidecarInstalled` 均为 `true`（ASAR 模式下 `hudMainPatched` & `hudPreloadPatched` 为 `true`，或 CDP 模式下 `cdpStatus.cdpInjectionEnabled` 为 `true` 且 `cdpStatus.activePort` 已就绪），且 `node setup.cjs --doctor` 无 `FAIL` 时，代表已完全安装就绪。
 
 ---
 
@@ -245,7 +268,8 @@ git pull origin main
 
 ### 常见问题排查 (FAQ)
 1. **Antigravity 客户端更新版本后，猫娘挂件消失了？**
-   客户端官方更新会覆盖原有的 `resources/app.asar`，属于正常现象；只需重新双击一次 [`双击安装观察窗补丁.bat`](./双击安装观察窗补丁.bat) 即可一键恢复（`hud_prefs.json` 中的个人配置还在）。
+   - **已开启 CDP 动态注入模式（默认）**：客户端升级覆盖 `app.asar` 后无需重跑 `.bat`，Sidecar 会自动接管注入。若通过应用内「Restart to Update」重启后发现观察台顶部显示「**CDP 待重启激活**」（因应用内重启未携带快捷方式参数），点击该胶囊中的「**立即检测 / 修复快捷方式**」并彻底关闭客户端后从快捷方式重新打开一次即可恢复。
+   - **仅使用传统 ASAR 补丁模式**：重新双击一次 [`双击安装观察窗补丁.bat`](./双击安装观察窗补丁.bat) 即可一键恢复（`hud_prefs.json` 中的个人配置还在）。
 2. **命令行执行 `node setup.cjs` 提示窗口被占用 / 已暂存 `.neko-staged`？**
    说明 Antigravity 进程仍在运行并锁住了 `app.asar`。只需彻底退出 Antigravity 后执行 `node setup.cjs --apply-staged`，或在 Windows 下直接执行 `node setup.cjs --kill --relaunch`。
 3. **修改气泡大小后感觉太小或太大，如何重置？**
@@ -271,14 +295,18 @@ git pull origin main
 │   └── preload_hud.js               # 渲染层注入：右下角 Gemini 猫娘挂件、确认提醒气泡、右键详情卡与观察弹窗
 ├── sidecars/neko-cockpit/
 │   ├── sidecar.json                 # Sidecar 清单 (AUX_PANE)
-│   ├── server.cjs                   # 本地观测 HTTP 服务 & Language Server / Transcript 引擎
-│   └── ui.html                      # Sidecar 侧栏 Web UI
+│   ├── server.cjs                   # 本地观测 HTTP 服务 & Language Server / Transcript 引擎 & /api/hud/* 路由
+│   ├── hud_host_bridge.cjs          # 供 CDP 模式复用的配置、资源、自定义上传与回合日志宿主桥
+│   ├── cdp_injector.cjs             # 零依赖 RFC 6455 CDP 动态注入器、三级端口发现与快捷方式自愈
+│   └── ui.html                      # Sidecar 侧栏 Web UI（含顶部 CDP 状态胶囊与配置弹窗）
 ├── skills/gemini-neko-cockpit/
 │   └── SKILL.md                     # 对话内快捷调用 Antigravity Skill
 ├── src/
 │   └── asar_patcher.js              # ASAR 无损重写与 SHA-256 块校验器
+├── tests/
+│   └── cdp_dual_mode.test.cjs       # 零依赖 node:test 自动化测试套件（双模偏好、CDP 注入/退让/热卸载、ASAR 零回归）
 ├── plugin.json                      # Antigravity 插件元信息 (v1.5.2)
-├── setup.cjs                        # 安装 / 暂存 / 状态检查 / 自检 / 卸载主程序
+├── setup.cjs                        # 安装 (--cdp / 默认 ASAR) / 暂存 / 状态检查 / 自检 / 卸载主程序
 ├── LICENSE                          # MIT 开源许可证
 ├── 双击安装观察窗补丁.bat             # Windows 一键安装脚本
 └── 双击卸载观察窗补丁.bat             # Windows 一键卸载脚本
