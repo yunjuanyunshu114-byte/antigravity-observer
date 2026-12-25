@@ -1534,6 +1534,7 @@
         customSounds: { press: '', release: '', complete: '', review: '' },
         customSoundNames: { press: '', release: '', complete: '', review: '' },
         avoidSidePane: true,
+        avoidLeftSidebar: true,
         avoidScrollbar: false,
         scrollbarMargin: 16,
         completionEasterEgg: true,
@@ -1601,6 +1602,7 @@
       curPose: 'idle',
       nativeSidePane: { active: false, left: 0, rightInset: 0, top: 0, bottom: 0, ts: 0 },
       lastSidePaneInset: 0,
+      lastLeftSidebarInset: 0,
       sidePaneResizeTimer: null,
       sidePaneIpcTimer: null,
       sidePaneLastIpcAt: 0,
@@ -2298,10 +2300,146 @@
         }
       } catch {}
 
-      if (Number.isFinite(bestLeft) && bestLeft < vw - 160 && (!ibRect || bestLeft >= ibRect.right - 24)) {
+      // Signal 4: right-edge hit-test probe (catches file viewer, artifact, diff & overlay drawers without needing specific testids)
+      try {
+        if (inputBox && typeof document.elementFromPoint === 'function') {
+          const probeX = Math.max(10, Math.round(vw - 28));
+          const probeYs = [Math.round(vh * 0.30), Math.round(vh * 0.50), Math.round(vh * 0.68)];
+          for (const py of probeYs) {
+            if (py <= 40 || py >= vh - 40) continue;
+            const hit = document.elementFromPoint(probeX, py);
+            if (!hit || isOwnHudNode(hit)) continue;
+            if (typeof hit.contains === 'function' && hit.contains(inputBox)) continue;
+            let cur = hit;
+            let bestPanelLeft = Infinity;
+            for (let i = 0; i < 24 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+              if (typeof cur.contains === 'function' && cur.contains(inputBox)) break;
+              const r = cur.getBoundingClientRect();
+              if (
+                r &&
+                r.width >= 200 &&
+                r.width <= vw * 0.72 &&
+                r.height >= Math.max(220, vh * 0.50) &&
+                r.right >= vw - 24 &&
+                r.left >= Math.max(200, vw * 0.24)
+              ) {
+                const cs = getComputedStyle(cur);
+                const pos = cs.position;
+                const bg = String(cs.backgroundColor || '');
+                const hasOpaqueBg = bg && bg !== 'transparent' && !/rgba\([^)]*,\s*0(?:\.0+)?\s*\)/i.test(bg);
+                const hasLeftBorder = parseFloat(cs.borderLeftWidth) >= 0.5 && cs.borderLeftStyle !== 'none';
+                const hasShadow = cs.boxShadow && cs.boxShadow !== 'none';
+                if (pos === 'fixed' || pos === 'absolute' || hasOpaqueBg || hasLeftBorder || hasShadow) {
+                  if (r.left < bestPanelLeft) bestPanelLeft = r.left;
+                }
+              }
+              cur = cur.parentElement;
+            }
+            if (Number.isFinite(bestPanelLeft) && bestPanelLeft < bestLeft) {
+              bestLeft = bestPanelLeft;
+            }
+          }
+        }
+      } catch {}
+
+      const minValidLeft = ibRect ? Math.min(ibRect.right - 24, Math.max(220, vw * 0.30)) : Math.max(220, vw * 0.30);
+      if (Number.isFinite(bestLeft) && bestLeft < vw - 160 && bestLeft >= minValidLeft) {
         return { active: true, left: Math.round(bestLeft), inset: Math.max(0, Math.round(vw - bestLeft)) };
       }
       return { active: false, left: vw, inset: 0 };
+    }
+
+    function detectLeftSidebar(vw, vh) {
+      if (hud.prefs.avoidLeftSidebar === false) {
+        return { active: false, right: 0, inset: 0 };
+      }
+      let bestRight = 0;
+      const inputBox = (() => {
+        try { return findVisibleEl('[data-testid="agent-input-box"]'); } catch { return null; }
+      })();
+      const ibRect = (() => {
+        if (!inputBox) return null;
+        try {
+          const r = inputBox.getBoundingClientRect();
+          return (r && r.width > 40 && r.height > 20) ? r : null;
+        } catch {
+          return null;
+        }
+      })();
+      const maxAllowedRight = Math.min(vw * 0.45, vw - 220, ibRect ? (ibRect.left + 24) : vw);
+
+      // Signal 1: split-pane geometry anchored on agent-input-box's left-hand sibling
+      try {
+        if (inputBox && ibRect) {
+          let child = inputBox;
+          for (let i = 0; i < 16 && child && child.parentElement && child.parentElement !== document.documentElement; i++) {
+            const parent = child.parentElement;
+            const parentRect = parent.getBoundingClientRect();
+            const childRect = child.getBoundingClientRect();
+            if (parentRect && childRect && parentRect.left <= 48 && childRect.left >= 120 && childRect.height >= vh * 0.45) {
+              const siblings = parent.children || [];
+              let foundSibling = false;
+              for (let j = 0; j < siblings.length; j++) {
+                const sib = siblings[j];
+                if (!sib || sib === child || isOwnHudNode(sib)) continue;
+                if (sib.getAttribute && (sib.getAttribute('data-visible') === 'false' || sib.getAttribute('aria-hidden') === 'true')) continue;
+                if (!isSidePaneElVisible(sib)) continue;
+                const sibRect = sib.getBoundingClientRect();
+                if (
+                  sibRect &&
+                  sibRect.left <= 48 &&
+                  sibRect.width >= 120 &&
+                  sibRect.width <= vw * 0.45 &&
+                  sibRect.height >= vh * 0.45 &&
+                  sibRect.right <= childRect.left + 12
+                ) {
+                  const paneEdge = childRect.left >= sibRect.right ? childRect.left : sibRect.right;
+                  if (paneEdge <= maxAllowedRight && paneEdge > bestRight) bestRight = paneEdge;
+                  foundSibling = true;
+                }
+              }
+              if (foundSibling) break;
+            }
+            if (parent === document.body) break;
+            child = parent;
+          }
+        }
+      } catch {}
+
+      // Signal 2: fallback via explicit left-sidebar anchor elements (works on Home / Settings too)
+      if (bestRight < 120) {
+        try {
+          const anchorEl = findVisibleEl('[data-testid="new-conversation-button"], [data-testid="conversation-row-sidebar"], [data-testid="project-group"], aside, nav');
+          if (anchorEl && !isOwnHudNode(anchorEl)) {
+            let cur = anchorEl;
+            for (let i = 0; i < 12 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+              if (inputBox && typeof cur.contains === 'function' && cur.contains(inputBox)) break;
+              const pr = cur.getBoundingClientRect();
+              if (pr && pr.left <= 48 && pr.width >= 120 && pr.width <= vw * 0.42 && pr.height >= vh * 0.55) {
+                if (pr.right <= maxAllowedRight && pr.right > bestRight) bestRight = pr.right;
+              }
+              cur = cur.parentElement;
+            }
+          }
+        } catch {}
+      }
+
+      if (bestRight >= 120 && bestRight <= maxAllowedRight) {
+        const rEdge = Math.round(bestRight);
+        return { active: true, right: rEdge, inset: rEdge };
+      }
+      return { active: false, right: 0, inset: 0 };
+    }
+
+    function getLeftEdgeInset(vwArg, vhArg, sizeArg, leftInfoArg) {
+      const vw = Math.max(200, vwArg || window.innerWidth || 1280);
+      const vh = Math.max(200, vhArg || window.innerHeight || 800);
+      const sz = sizeArg || hud.prefs.size || 112;
+      const leftInfo = leftInfoArg || detectLeftSidebar(vw, vh);
+      if (leftInfo.active) {
+        return Math.min(leftInfo.inset, Math.max(0, vw - sz));
+      }
+      return 0;
     }
 
     function getRightEdgeInset(vwArg, vhArg, sizeArg, sideInfoArg) {
@@ -2316,7 +2454,7 @@
       return scroll;
     }
 
-    function anchorToLeftTop(anchor, size, sideInfoArg) {
+    function anchorToLeftTop(anchor, size, sideInfoArg, leftInfoArg) {
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
       const a = anchor || { v: 2, hAnchor: 'right', hDist: 0, vAnchor: 'bottom', vDist: 0 };
@@ -2325,8 +2463,10 @@
       const hDist = Math.min(Math.max(0, Number(a.hDist) || 0), maxLeft);
       const vDist = Math.min(Math.max(0, Number(a.vDist) || 0), maxTop);
       if (a.hAnchor === 'left') {
+        const leftInset = getLeftEdgeInset(vw, vh, size, leftInfoArg);
+        const effLeft = Math.min(Math.max(hDist, leftInset), maxLeft);
         return {
-          left: hDist,
+          left: effLeft,
           top: a.vAnchor === 'top' ? vDist : Math.max(0, vh - size - vDist)
         };
       }
@@ -2337,21 +2477,25 @@
       };
     }
 
-    function updateOrientationClasses(left, top, size, sideInfoArg) {
+    function updateOrientationClasses(left, top, size, sideInfoArg, leftInfoArg) {
       const root = document.getElementById(IDS.petRoot);
       if (!root) return;
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
       const sideInfo = sideInfoArg || detectRightSidePane(vw, vh);
+      const leftInfo = leftInfoArg || detectLeftSidebar(vw, vh);
       const cx = left + size / 2;
       const cy = top + size / 2;
       const isDragging = root.classList.contains('is-dragging');
       let isLeft;
       if (!isDragging && sideInfo && sideInfo.active && hud.prefs.anchor && hud.prefs.anchor.hAnchor === 'right' && (left + size) >= 240) {
         isLeft = false;
+      } else if (!isDragging && leftInfo && leftInfo.active && hud.prefs.anchor && hud.prefs.anchor.hAnchor === 'left') {
+        isLeft = true;
       } else {
-        const effVw = (sideInfo && sideInfo.active) ? Math.max(size + 40, sideInfo.left) : vw;
-        isLeft = cx < effVw * 0.5;
+        const chatLeft = (leftInfo && leftInfo.active) ? leftInfo.right : 0;
+        const chatRight = (sideInfo && sideInfo.active) ? Math.max(chatLeft + size + 40, sideInfo.left) : vw;
+        isLeft = cx < (chatLeft + chatRight) * 0.5;
       }
       root.classList.toggle('is-left', isLeft);
       root.classList.toggle('is-top', cy < vh * 0.42);
@@ -2364,17 +2508,19 @@
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
       const sideInfo = detectRightSidePane(vw, vh);
+      const leftInfo = detectLeftSidebar(vw, vh);
       const allowOver = Boolean(opts && opts.allowOverSidePane);
+      const minLeft = allowOver ? 0 : getLeftEdgeInset(vw, vh, sz, leftInfo);
       const maxLeft = allowOver
         ? Math.max(0, vw - sz)
-        : Math.max(0, vw - sz - getRightEdgeInset(vw, vh, sz, sideInfo));
-      const clampedL = Math.min(Math.max(0, Math.round(left)), maxLeft);
+        : Math.max(minLeft, vw - sz - getRightEdgeInset(vw, vh, sz, sideInfo));
+      const clampedL = Math.min(Math.max(minLeft, Math.round(left)), maxLeft);
       const clampedT = Math.min(Math.max(0, Math.round(top)), Math.max(0, vh - sz));
       root.style.left = `${clampedL}px`;
       root.style.top = `${clampedT}px`;
       root.style.right = 'auto';
       root.style.bottom = 'auto';
-      updateOrientationClasses(clampedL, clampedT, sz, sideInfo);
+      updateOrientationClasses(clampedL, clampedT, sz, sideInfo, leftInfo);
       return { left: clampedL, top: clampedT };
     }
 
@@ -2391,8 +2537,10 @@
       const vw = Math.max(200, window.innerWidth || 1280);
       const vh = Math.max(200, window.innerHeight || 800);
       const sideInfo = detectRightSidePane(vw, vh);
+      const leftInfo = detectLeftSidebar(vw, vh);
       hud.lastSidePaneInset = sideInfo.inset;
-      const pos = anchorToLeftTop(hud.prefs.anchor, sz, sideInfo);
+      hud.lastLeftSidebarInset = leftInfo.inset;
+      const pos = anchorToLeftTop(hud.prefs.anchor, sz, sideInfo, leftInfo);
       setPetLeftTop(pos.left, pos.top);
     }
 
@@ -3942,6 +4090,11 @@
             ].map(([k, lbl]) => `<button type="button" class="gn-chip ${curCorner === k ? 'is-active' : ''}" data-gn-corner="${k}">${lbl}</button>`).join('')}
           </div>
           <div class="gn-set-label" style="margin-top:8px;">
+            <span>📐 避让左侧边栏</span>
+            <button type="button" class="gn-chip ${hud.prefs.avoidLeftSidebar !== false ? 'is-active' : ''}" data-gn-pet="toggle-avoid-left-sidebar">${hud.prefs.avoidLeftSidebar !== false ? '已开启' : '已关闭'}</button>
+          </div>
+          ${hud.prefs.avoidLeftSidebar !== false ? `<div class="gn-set-hint" style="font-size:10px;opacity:.7;margin-top:2px;">左下角停靠时自动贴紧左侧栏外缘，避免遮挡设置按钮</div>` : ''}
+          <div class="gn-set-label" style="margin-top:8px;">
             <span>📐 避让右侧边栏</span>
             <button type="button" class="gn-chip ${hud.prefs.avoidSidePane !== false ? 'is-active' : ''}" data-gn-pet="toggle-avoid-side-pane">${hud.prefs.avoidSidePane !== false ? '已开启' : '已关闭'}</button>
           </div>
@@ -4599,21 +4752,28 @@
         const cy = r.top + sz / 2;
 
         const sideInfo = detectRightSidePane(vw, vh);
-        const effVw = sideInfo.active ? Math.max(200, sideInfo.left) : vw;
+        const leftInfo = detectLeftSidebar(vw, vh);
+        const leftInset = getLeftEdgeInset(vw, vh, sz, leftInfo);
         const rightInset = getRightEdgeInset(vw, vh, sz, sideInfo);
-        const snapRight = cx > effVw * 0.72;
-        const snapLeft = cx < effVw * 0.25;
+        const chatLeft = leftInset;
+        const chatRight = sideInfo.active ? Math.max(chatLeft + 200, sideInfo.left) : vw;
+        const chatWidth = Math.max(200, chatRight - chatLeft);
+        const snapRight = cx > chatLeft + chatWidth * 0.72;
+        const snapLeft = cx < chatLeft + chatWidth * 0.28;
         let targetL = r.left;
         let targetT = r.top;
-        if (snapLeft) targetL = 0;
-        else if (snapRight) targetL = Math.max(0, vw - sz - rightInset);
+        if (snapLeft) targetL = leftInset;
+        else if (snapRight) targetL = Math.max(leftInset, vw - sz - rightInset);
 
         if (cy < vh * 0.25) targetT = 36;
         else if (cy > vh * 0.75) targetT = vh - sz;
 
         const finalPos = setPetLeftTop(targetL, targetT) || { left: targetL, top: targetT };
         const newAnchor = computeAnchorFromRect(finalPos.left, finalPos.top, sz);
-        if (snapRight) {
+        if (snapLeft) {
+          newAnchor.hAnchor = 'left';
+          newAnchor.hDist = 0;
+        } else if (snapRight) {
           newAnchor.hAnchor = 'right';
           newAnchor.hDist = 0;
         }
@@ -4727,6 +4887,14 @@
                 renderSettingsPanel();
               }
             }).catch(() => {});
+          } else if (act === 'toggle-avoid-left-sidebar') {
+            const nextAvoidLeft = hud.prefs.avoidLeftSidebar === false;
+            if (!nextAvoidLeft) {
+              hud.lastLeftSidebarInset = 0;
+            }
+            savePrefsPatch({ avoidLeftSidebar: nextAvoidLeft });
+            applyPetPositionFromAnchor();
+            renderSettingsPanel();
           } else if (act === 'toggle-avoid-side-pane') {
             const nextAvoid = hud.prefs.avoidSidePane === false;
             if (!nextAvoid) {
@@ -5764,8 +5932,10 @@
           const vw = Math.max(200, window.innerWidth || 1280);
           const vh = Math.max(200, window.innerHeight || 800);
           const side = detectRightSidePane(vw, vh);
-          if (side.inset !== hud.lastSidePaneInset) {
+          const leftSide = detectLeftSidebar(vw, vh);
+          if (side.inset !== hud.lastSidePaneInset || leftSide.inset !== hud.lastLeftSidebarInset) {
             hud.lastSidePaneInset = side.inset;
+            hud.lastLeftSidebarInset = leftSide.inset;
             const petRoot = document.getElementById(IDS.petRoot);
             if (isContinuousResize && petRoot) {
               petRoot.classList.add('is-resizing');
@@ -5792,7 +5962,7 @@
               for (let i = 0; i < 12 && cur && cur.parentElement && cur.parentElement !== document.body; i++) {
                 const pr = cur.parentElement.getBoundingClientRect();
                 const cr = cur.getBoundingClientRect();
-                if (pr && cr && cr.height >= vh * 0.45 && pr.right >= vw - 48 && cr.right < pr.right - 20) {
+                if (pr && cr && cr.height >= vh * 0.45 && ((pr.right >= vw - 48 && cr.right < pr.right - 20) || (pr.left <= 48 && cr.left > pr.left + 20))) {
                   target = cur;
                   break;
                 }

@@ -80,6 +80,7 @@
         review: ''
       },
       avoidSidePane: true,
+      avoidLeftSidebar: true,
       avoidScrollbar: false,
       scrollbarMargin: 16,
       completionEasterEgg: true,
@@ -243,6 +244,7 @@
       merged.customSoundNames = normalizeCustomSoundNames(merged.customSoundNames, merged.customSounds);
       merged.customAudioPath = merged.customSounds.release || '';
       merged.avoidSidePane = merged.avoidSidePane !== false;
+      merged.avoidLeftSidebar = merged.avoidLeftSidebar !== false;
       merged.avoidScrollbar = Boolean(merged.avoidScrollbar);
       const sm = Number(merged.scrollbarMargin);
       merged.scrollbarMargin = Number.isFinite(sm)
