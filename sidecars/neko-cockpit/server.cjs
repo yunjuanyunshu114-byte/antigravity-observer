@@ -1681,6 +1681,9 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
         dBucket.outTok = Math.max(0, (dBucket.outTok || 0) + deltaOut);
         const deltaTot = deltaIn + deltaCache + deltaOut;
         const rawModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : '';
+        if (rawModel && entry.prompts.length > 0) {
+          entry.prompts[entry.prompts.length - 1].model = rawModel;
+        }
         if (rawModel && deltaTot !== 0) {
           dBucket.models[rawModel] = Math.max(0, (dBucket.models[rawModel] || 0) + deltaTot);
         }
@@ -5423,6 +5426,11 @@ class AgyCockpitServer {
             ? Math.max(0, Math.round((afterWeek - base.usedWeek) * 100) / 100)
             : null;
           const deltaTokens = Math.max(0, (Number(entry.totalTokens) || 0) - (Number(base.totalTokens) || 0));
+          const resolvedModel =
+            entry.modelLabel ||
+            this.lookupModelLabel(entry.modelEnum) ||
+            (entry.prompts && entry.prompts.length > 0 ? entry.prompts[entry.prompts.length - 1].model : '') ||
+            '';
           if (delta5h !== null || deltaWeek !== null || deltaTokens > 0) {
             this.appendTurnQuotaLog({
               convId: base.convId,
@@ -5430,7 +5438,7 @@ class AgyCockpitServer {
               delta5h,
               deltaWeek,
               deltaTokens,
-              model: 'Gemini Models',
+              model: resolvedModel || 'Gemini Models',
               at: Date.now(),
               source: 'sidecar'
             });
@@ -7460,6 +7468,7 @@ class AgyCockpitServer {
             let q5 = 0;
             let qw = 0;
             let qTok = 0;
+            let logModel = '';
             let matched = false;
             if (startMs > 0 || p.index) {
               for (const r of convLogs) {
@@ -7468,6 +7477,7 @@ class AgyCockpitServer {
                   if (typeof r.delta5h === 'number') q5 += r.delta5h;
                   if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
                   if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
+                  if (r.model && !/^gemini models$/i.test(String(r.model).trim())) logModel = String(r.model).trim();
                   continue;
                 }
                 if (!r.promptIndex && startMs > 0) {
@@ -7477,18 +7487,25 @@ class AgyCockpitServer {
                     if (typeof r.delta5h === 'number') q5 += r.delta5h;
                     if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
                     if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
+                    if (r.model && !/^gemini models$/i.test(String(r.model).trim())) logModel = String(r.model).trim();
                   }
                 }
               }
             }
-            return matched
-              ? {
-                  ...p,
-                  quota5hPct: Math.round(q5 * 100) / 100,
-                  quotaWeekPct: Math.round(qw * 100) / 100,
-                  deltaTokens: qTok
-                }
-              : p;
+            const rawModelHint = p.model || logModel || '';
+            const catalogModel = rawModelHint ? this.lookupModelByAny(rawModelHint) : null;
+            const resolvedModelLabel = (catalogModel && catalogModel.label) || rawModelHint || '';
+            return {
+              ...p,
+              ...(resolvedModelLabel ? { modelLabel: resolvedModelLabel } : {}),
+              ...(matched
+                ? {
+                    quota5hPct: Math.round(q5 * 100) / 100,
+                    quotaWeekPct: Math.round(qw * 100) / 100,
+                    deltaTokens: qTok
+                  }
+                : {})
+            };
           });
         }
       }
