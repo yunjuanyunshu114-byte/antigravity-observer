@@ -1900,16 +1900,31 @@
           }
         } catch {}
         const nowAt = Number(entry.at) || Date.now();
-        const dup = list.some((r) => r && String(r.convId || '').toLowerCase() === convId && Math.abs((Number(r.at) || 0) - nowAt) < 15000);
+        const segId = entry.segmentId ? String(entry.segmentId).trim() : '';
+        const dup = list.some((r) => {
+          if (!r || String(r.convId || '').toLowerCase() !== convId) return false;
+          if (segId && r.segmentId) return String(r.segmentId).trim() === segId;
+          if (segId || r.segmentId) return false;
+          return Math.abs((Number(r.at) || 0) - nowAt) < 15000;
+        });
         if (!dup) {
-          list.push({
+          const rec = {
             convId,
             delta5h: typeof entry.delta5h === 'number' ? entry.delta5h : null,
             deltaWeek: typeof entry.deltaWeek === 'number' ? entry.deltaWeek : null,
             deltaTokens: Number(entry.deltaTokens) || 0,
             model: String(entry.model || ''),
             at: nowAt
-          });
+          };
+          if (entry.promptIndex) rec.promptIndex = Number(entry.promptIndex) || 0;
+          if (segId) rec.segmentId = segId;
+          if (entry.phase) rec.phase = String(entry.phase);
+          if (typeof entry.deltaMainTokens === 'number') rec.deltaMainTokens = entry.deltaMainTokens;
+          if (typeof entry.deltaSubagentTokens === 'number') rec.deltaSubagentTokens = entry.deltaSubagentTokens;
+          if (typeof entry.hadActiveChildren === 'boolean') rec.hadActiveChildren = entry.hadActiveChildren;
+          if (typeof entry.concurrentActiveConvs === 'number') rec.concurrentActiveConvs = entry.concurrentActiveConvs;
+          if (entry.source) rec.source = String(entry.source);
+          list.push(rec);
           if (list.length > 2000) list = list.slice(list.length - 2000);
           fs.mkdirSync(path.dirname(PROMPT_QUOTA_LOG_PATH), { recursive: true });
           fs.writeFileSync(PROMPT_QUOTA_LOG_PATH, JSON.stringify(list), 'utf8');

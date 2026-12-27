@@ -18,6 +18,7 @@ const APP_CANDIDATES = ['antigravity', 'antigravity-ide', 'antigravity-cli'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SENDER_UUID_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/a-z0-9_-])/i;
 const CHILD_CONV_RE = /\bconversation(?:Id|_id)?["'\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+const SWARM_WAIT_PARKED_RE = /(?:^|[\r\n])\s*Waiting for (?:a message that|any message posted\b)/i;
 const GIT_COMMIT_OUT_RE = /\[[\w./-]+(?:\s+\([^)]+\))?\s+([0-9a-f]{7,12})\]/g;
 
 const FALLBACK_PRELOAD_JS = `(function() {
@@ -1270,6 +1271,8 @@ function createEmptyEntry(convId) {
     lastStepStatus: '',
     lastStepHasToolCalls: false,
     lastStepIsCompletedReply: false,
+    lastStepIsParkedWait: false,
+    lastPlannerCalledSwarmWait: false,
     lastStepWaitKind: '',
     lastStepWaitDelayMs: 0,
     lastStepWaitToolName: '',
@@ -1397,6 +1400,7 @@ function isEntryThinking(entry, nowMs = Date.now()) {
   if (!lastAct || nowMs - lastAct > 180000) return false;
   if (entry.awaitingHandoffResponse) return true;
   if (entry.lastStepStatus === 'RUNNING') return true;
+  if (entry.lastStepType === 'GENERIC' && entry.lastStepIsParkedWait) return false;
   if (
     entry.lastStepType === 'USER_INPUT' ||
     entry.lastStepType === 'GENERIC' ||
@@ -1437,13 +1441,19 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
     const sIdx = parseInt(fastStepMatch[1], 10);
     if (Number.isFinite(sIdx) && sIdx + 1 > (entry.stepCount || 0)) entry.stepCount = sIdx + 1;
   }
-  if (hasGeneric && !hasSubagentCreation) {
+  if (
+    hasGeneric &&
+    !hasSubagentCreation &&
+    !entry.lastPlannerCalledSwarmWait &&
+    !line.includes('Waiting for ')
+  ) {
     entry.lastStepType = 'GENERIC';
     entry.lastStepStatus = line.includes('"status":"RUNNING"')
       ? 'RUNNING'
       : (line.includes('"status":"ERROR"') ? 'ERROR' : 'DONE');
     entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
+    entry.lastStepIsParkedWait = false;
     entry.lastStepWaitKind = '';
     entry.lastStepWaitDelayMs = 0;
     entry.lastStepWaitToolName = '';
@@ -1469,6 +1479,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
     entry.lastStepStatus = 'ERROR';
     entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
+    entry.lastStepIsParkedWait = false;
+    entry.lastPlannerCalledSwarmWait = false;
     entry.lastStepWaitKind = '';
     entry.lastStepWaitDelayMs = 0;
     entry.lastStepWaitToolName = '';
@@ -1533,6 +1545,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
         entry.lastStepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
         entry.lastStepHasToolCalls = false;
         entry.lastStepIsCompletedReply = false;
+        entry.lastStepIsParkedWait = false;
+        entry.lastPlannerCalledSwarmWait = false;
         entry.lastStepWaitKind = '';
         entry.lastStepWaitDelayMs = 0;
         entry.lastStepWaitToolName = '';
@@ -1554,6 +1568,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
       entry.lastStepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
       entry.lastStepHasToolCalls = false;
       entry.lastStepIsCompletedReply = false;
+      entry.lastStepIsParkedWait = false;
+      entry.lastPlannerCalledSwarmWait = false;
       entry.lastStepWaitKind = '';
       entry.lastStepWaitDelayMs = 0;
       entry.lastStepWaitToolName = '';
@@ -1619,6 +1635,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
     entry.lastStepType = 'PLANNER_RESPONSE';
     entry.lastStepStatus = stepStatus;
     entry.lastStepHasToolCalls = hasTools;
+    entry.lastPlannerCalledSwarmWait = hasTools && obj.tool_calls.some((t) => /swarm_wait/i.test(String((t && t.name) || '')));
+    entry.lastStepIsParkedWait = false;
     entry.lastStepWaitKind = waitSpec.kind;
     entry.lastStepWaitDelayMs = waitSpec.delayMs;
     entry.lastStepWaitToolName = waitSpec.toolName || '';
@@ -1802,6 +1820,8 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
     if (isRepeatStep) return false;
     if (stepIdx >= 0) entry.lastParsedStepIndex = stepIdx;
     entry.lastStepIsCompletedReply = false;
+    entry.lastStepIsParkedWait = false;
+    entry.lastPlannerCalledSwarmWait = false;
     entry.compactCount += 1;
     entry.promptsSinceLastCompact = 0;
     if (entry.lastPlannerTokens > 0) {
@@ -1849,10 +1869,20 @@ function processTranscriptLine(entry, line, isFirstLine, fallbackMtimeMs = 0, st
   }
 
   if (type === 'GENERIC' || type === 'SYSTEM_MESSAGE') {
+    const stepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
     entry.lastStepType = type === 'GENERIC' ? 'GENERIC' : 'SYSTEM_MESSAGE';
-    entry.lastStepStatus = typeof obj.status === 'string' ? obj.status : 'DONE';
+    entry.lastStepStatus = stepStatus;
     entry.lastStepHasToolCalls = false;
     entry.lastStepIsCompletedReply = false;
+    if (type === 'GENERIC') {
+      const isParkedText = SWARM_WAIT_PARKED_RE.test(content.trim());
+      entry.lastStepIsParkedWait = Boolean(
+        (entry.lastPlannerCalledSwarmWait || isParkedText) && stepStatus !== 'RUNNING'
+      );
+    } else {
+      entry.lastStepIsParkedWait = false;
+      entry.lastPlannerCalledSwarmWait = false;
+    }
     entry.lastStepWaitKind = '';
     entry.lastStepWaitDelayMs = 0;
     entry.lastStepWaitToolName = '';
@@ -3410,6 +3440,8 @@ class AgyCockpitServer {
     this.accountQuotasMap = this.loadAccountQuotas();
     this.initialBootScanDone = false;
     this.turnBaselines = this.loadTurnBaselines();
+    this.lastCompletedTurnByConv = new Map();
+    this.lastClosedPromptByConv = new Map();
     this.turnQuotaSyncInFlight = false;
 
     this.diagnosticsState = null;
@@ -3607,6 +3639,8 @@ class AgyCockpitServer {
               item.lastStepStatus = item.lastStepStatus || '';
               item.lastStepHasToolCalls = Boolean(item.lastStepHasToolCalls);
               item.lastStepIsCompletedReply = Boolean(item.lastStepIsCompletedReply);
+              item.lastStepIsParkedWait = Boolean(item.lastStepIsParkedWait);
+              item.lastPlannerCalledSwarmWait = Boolean(item.lastPlannerCalledSwarmWait);
               item.lastStepWaitKind = item.lastStepWaitKind || '';
               item.lastStepWaitDelayMs = item.lastStepWaitDelayMs || 0;
               item.lastStepWaitToolName = item.lastStepWaitToolName || '';
@@ -3878,6 +3912,7 @@ class AgyCockpitServer {
             annotTitle,
             stepCount: Number(summary.stepCount) || 0,
             status: st,
+            hasActiveChildren: Boolean(summary.hasActiveChildren),
             waitingSteps,
             lastModifiedMs: summary.lastModifiedTime ? (Date.parse(summary.lastModifiedTime) || 0) : 0
           });
@@ -5324,7 +5359,76 @@ class AgyCockpitServer {
       if (typeof b.remainingPct === 'number') return Math.round((100 - b.remainingPct) * 100) / 100;
       return null;
     };
-    return { used5h: readUsed(b5), usedWeek: readUsed(bw) };
+    const readResetMs = (b) => {
+      if (!b) return 0;
+      const ms = Number(b.resetMs || b.resetAtMs || 0);
+      if (Number.isFinite(ms) && ms > 0) return ms;
+      if (typeof b.resetTime === 'string' && b.resetTime) {
+        const parsed = Date.parse(b.resetTime);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return 0;
+    };
+    return {
+      used5h: readUsed(b5),
+      usedWeek: readUsed(bw),
+      reset5hMs: readResetMs(b5),
+      resetWeekMs: readResetMs(bw)
+    };
+  }
+
+  computeWindowDelta(baseUsed, afterUsed, baseResetMs, afterResetMs, windowKind, startedAt, finishedAt, poolKey = 'gemini') {
+    if (baseUsed === null || baseUsed === undefined || afterUsed === null || afterUsed === undefined) {
+      return { delta: null, resetOccurred: false };
+    }
+    const bUsed = Number(baseUsed);
+    const aUsed = Number(afterUsed);
+    const bRst = Number(baseResetMs) || 0;
+    const aRst = Number(afterResetMs) || 0;
+    const resetOccurred = Boolean(
+      (bRst > 0 && aRst > bRst + 60000) ||
+      (aUsed + 0.1 < bUsed)
+    );
+    if (!resetOccurred) {
+      return { delta: Math.max(0, Math.round((aUsed - bUsed) * 100) / 100), resetOccurred: false };
+    }
+    let preResetMaxUsed = null;
+    try {
+      const { historyPath } = this.getQuotaStoragePaths();
+      if (historyPath && fs.existsSync(historyPath)) {
+        const raw = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
+        const pools = raw && raw.pools && typeof raw.pools === 'object' ? raw.pools : {};
+        const pool = pools[poolKey] || Object.values(pools).find((p) => p && /gemini/i.test(String(p.label || ''))) || null;
+        const pts = pool && Array.isArray(pool.points) ? pool.points : [];
+        const minTs = (Number(startedAt) || 0) - 5000;
+        const maxTs = (Number(finishedAt) || Date.now()) + 5000;
+        const remIdx = windowKind === 'weekly' ? 2 : 1;
+        const rstIdx = windowKind === 'weekly' ? 4 : 3;
+        for (const pt of pts) {
+          if (!Array.isArray(pt)) continue;
+          const ts = Number(pt[0]) || 0;
+          if (minTs > 0 && ts < minTs) continue;
+          if (ts > maxTs) continue;
+          const ptRem = pt[remIdx];
+          if (typeof ptRem !== 'number' || !Number.isFinite(ptRem)) continue;
+          const ptRst = Number(pt[rstIdx]) || 0;
+          const matchesOldWindow =
+            (bRst > 0 && ptRst > 0 && Math.abs(ptRst - bRst) <= 60000) ||
+            (aRst > 0 && ptRst > 0 && ptRst < aRst - 60000);
+          if (!matchesOldWindow) continue;
+          const ptUsed = Math.round((100 - ptRem) * 100) / 100;
+          if (preResetMaxUsed === null || ptUsed > preResetMaxUsed) {
+            preResetMaxUsed = ptUsed;
+          }
+        }
+      }
+    } catch {}
+    const preBurn = preResetMaxUsed !== null ? Math.max(0, preResetMaxUsed - bUsed) : 0;
+    const postBurn = Math.max(0, aUsed);
+    return {
+      delta: Math.round((preBurn + postBurn) * 100) / 100,
+      resetOccurred: true
+    };
   }
 
   appendTurnQuotaLog(record) {
@@ -5337,17 +5441,87 @@ class AgyCockpitServer {
       }
       const cid = String(record.convId || '').toLowerCase();
       const nowAt = Number(record.at) || Date.now();
+      const segId = record.segmentId ? String(record.segmentId).trim() : '';
       const dup = list.some((r) => {
         if (!r || String(r.convId || '').toLowerCase() !== cid) return false;
+        if (segId && r.segmentId) return String(r.segmentId).trim() === segId;
+        if (segId || r.segmentId) return false;
         if (record.promptIndex && r.promptIndex && Number(r.promptIndex) === Number(record.promptIndex)) return true;
         return Math.abs((Number(r.at) || 0) - nowAt) < 15000;
       });
-      if (dup) return;
+      if (dup) return false;
       list.push(record);
       if (list.length > 2000) list = list.slice(list.length - 2000);
       fs.mkdirSync(path.dirname(logPath), { recursive: true });
       fs.writeFileSync(logPath, JSON.stringify(list), 'utf8');
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  hasLoggedPromptSegment(cid, promptIndex) {
+    if (!cid || !promptIndex) return false;
+    if (this.lastClosedPromptByConv.get(cid) === Number(promptIndex)) return true;
+    try {
+      const { logPath } = this.getQuotaStoragePaths();
+      if (!fs.existsSync(logPath)) return false;
+      const raw = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+      if (!Array.isArray(raw)) return false;
+      return raw.some(
+        (r) => r && String(r.convId || '').toLowerCase() === cid && Number(r.promptIndex) === Number(promptIndex)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  getSubagentTrackingSummary(entry, nowMs = Date.now()) {
+    const cid = String((entry && entry.id) || '').toLowerCase();
+    const lsMeta = cid ? this.lsTrajectoryMeta.get(cid) : null;
+    const isMainRunning = Boolean(
+      isEntryThinking(entry, nowMs) ||
+      (lsMeta && (lsMeta.status === 'CASCADE_RUN_STATUS_RUNNING' || lsMeta.status === 'CASCADE_RUN_STATUS_BUSY'))
+    );
+    const seen = new Set();
+    let subagentTokensTotal = 0;
+    let activeChildCount = 0;
+    for (const rawId of (entry && entry.spawnedSubagentIds) || []) {
+      const childId = typeof rawId === 'string' ? rawId.trim().toLowerCase() : '';
+      if (!childId || childId === cid || seen.has(childId)) continue;
+      seen.add(childId);
+      const child = this.convCache.get(childId);
+      if (!child) continue;
+      subagentTokensTotal += Number(child.totalTokens) || 0;
+      const childLsMeta = this.lsTrajectoryMeta.get(childId);
+      const childLsRunning = Boolean(
+        childLsMeta && (childLsMeta.status === 'CASCADE_RUN_STATUS_RUNNING' || childLsMeta.status === 'CASCADE_RUN_STATUS_BUSY')
+      );
+      const childLsWait = Boolean(childLsMeta && Array.isArray(childLsMeta.waitingSteps) && childLsMeta.waitingSteps.length > 0);
+      const childWait = childLsWait || Boolean(getEntryWaitState(child, nowMs));
+      const childParkedWait = Boolean(
+        !childLsRunning &&
+        !childWait &&
+        child.lastStepType === 'GENERIC' &&
+        child.lastStepIsParkedWait &&
+        child.lastStepStatus !== 'RUNNING'
+      );
+      const childThinking = !childParkedWait && (childLsRunning || isEntryThinking(child, nowMs));
+      if (childThinking || childWait) {
+        activeChildCount += 1;
+      }
+    }
+    const lsHasActiveChildren = Boolean(lsMeta && lsMeta.hasActiveChildren);
+    const hasActiveChildren = activeChildCount > 0 || lsHasActiveChildren;
+    const effectiveActiveChildCount = activeChildCount > 0 ? activeChildCount : (lsHasActiveChildren ? 1 : 0);
+    return {
+      isMainRunning,
+      isAnyRunning: isMainRunning || hasActiveChildren,
+      hasActiveChildren,
+      activeChildCount: effectiveActiveChildCount,
+      subagentTokensTotal,
+      subagentCount: seen.size
+    };
   }
 
   async syncTurnQuotaTracking() {
@@ -5357,33 +5531,56 @@ class AgyCockpitServer {
       if (!this.cachedQuota) {
         await this.refreshQuotaSummary({ maxAgeMs: 10000 });
       }
-      let baselinesDirty = false;
-      const finishedList = [];
+      const nowMs = Date.now();
+      const snapshots = [];
+      let concurrentActiveConvs = 0;
       for (const entry of this.convCache.values()) {
         if (!entry || entry.isSubagent || !entry.id) continue;
         const cid = String(entry.id).toLowerCase();
-        const lsMeta = this.lsTrajectoryMeta.get(cid);
-        const isRunning = Boolean(
-          entry.isThinking ||
-          (lsMeta && (lsMeta.status === 'CASCADE_RUN_STATUS_RUNNING' || lsMeta.status === 'CASCADE_RUN_STATUS_BUSY'))
-        );
+        const subSum = this.getSubagentTrackingSummary(entry, nowMs);
+        if (subSum.isAnyRunning) concurrentActiveConvs += 1;
+        snapshots.push({ entry, cid, subSum });
+      }
+
+      let baselinesDirty = false;
+      const finishedList = [];
+      for (const { entry, cid, subSum } of snapshots) {
+        const isRunning = subSum.isAnyRunning;
         const hasBase = Boolean(this.turnBaselines[cid]);
         const baseObj = hasBase ? this.turnBaselines[cid] : null;
+        if (hasBase) {
+          if (subSum.hasActiveChildren && !baseObj.hadActiveChildren) {
+            baseObj.hadActiveChildren = true;
+            baselinesDirty = true;
+          }
+          if (isRunning && concurrentActiveConvs > (Number(baseObj.maxConcurrentConvs) || 1)) {
+            baseObj.maxConcurrentConvs = concurrentActiveConvs;
+            baselinesDirty = true;
+          }
+        }
         const curPromptIdx = Number(entry.promptCount) || 0;
         if (hasBase && curPromptIdx > (Number(baseObj.promptIndex) || 0)) {
-          finishedList.push({ entry, base: baseObj });
+          finishedList.push({ entry, base: baseObj, subSum, closedReason: 'next_prompt' });
           if (isRunning) {
             if (!this.cachedQuota || Date.now() - (this.cachedQuota.fetchedAtMs || 0) > 8000) {
               await this.refreshQuotaSummary({ maxAgeMs: 4000 });
             }
-            const { used5h, usedWeek } = this.extractQuotaUsedPair(this.cachedQuota);
+            const { used5h, usedWeek, reset5hMs, resetWeekMs } = this.extractQuotaUsedPair(this.cachedQuota);
+            const startedAt = Date.now();
             this.turnBaselines[cid] = {
               convId: cid,
               promptIndex: curPromptIdx,
+              segmentId: `${cid}:p${curPromptIdx}:${startedAt}`,
+              phase: this.hasLoggedPromptSegment(cid, curPromptIdx) ? 'followup' : 'main',
               totalTokens: Number(entry.totalTokens) || 0,
+              subagentTokens: subSum.subagentTokensTotal,
               used5h,
               usedWeek,
-              startedAt: Date.now()
+              reset5hMs,
+              resetWeekMs,
+              hadActiveChildren: subSum.hasActiveChildren,
+              maxConcurrentConvs: Math.max(1, concurrentActiveConvs),
+              startedAt
             };
           } else {
             delete this.turnBaselines[cid];
@@ -5393,18 +5590,26 @@ class AgyCockpitServer {
           if (!this.cachedQuota || Date.now() - (this.cachedQuota.fetchedAtMs || 0) > 8000) {
             await this.refreshQuotaSummary({ maxAgeMs: 4000 });
           }
-          const { used5h, usedWeek } = this.extractQuotaUsedPair(this.cachedQuota);
+          const { used5h, usedWeek, reset5hMs, resetWeekMs } = this.extractQuotaUsedPair(this.cachedQuota);
+          const startedAt = Date.now();
           this.turnBaselines[cid] = {
             convId: cid,
-            promptIndex: Number(entry.promptCount) || 0,
+            promptIndex: curPromptIdx,
+            segmentId: `${cid}:p${curPromptIdx}:${startedAt}`,
+            phase: this.hasLoggedPromptSegment(cid, curPromptIdx) ? 'followup' : 'main',
             totalTokens: Number(entry.totalTokens) || 0,
+            subagentTokens: subSum.subagentTokensTotal,
             used5h,
             usedWeek,
-            startedAt: Date.now()
+            reset5hMs,
+            resetWeekMs,
+            hadActiveChildren: subSum.hasActiveChildren,
+            maxConcurrentConvs: Math.max(1, concurrentActiveConvs),
+            startedAt
           };
           baselinesDirty = true;
         } else if (hasBase && !isRunning) {
-          finishedList.push({ entry, base: this.turnBaselines[cid] });
+          finishedList.push({ entry, base: baseObj, subSum, closedReason: 'idle' });
           delete this.turnBaselines[cid];
           baselinesDirty = true;
         }
@@ -5414,26 +5619,75 @@ class AgyCockpitServer {
       }
       if (finishedList.length > 0) {
         const freshQuota = await this.refreshQuotaSummary({ maxAgeMs: 1000 });
-        const { used5h: after5h, usedWeek: afterWeek } = this.extractQuotaUsedPair(freshQuota);
-        for (const { entry, base } of finishedList) {
-          const delta5h = (base.used5h !== null && after5h !== null)
-            ? Math.max(0, Math.round((after5h - base.used5h) * 100) / 100)
-            : null;
-          const deltaWeek = (base.usedWeek !== null && afterWeek !== null)
-            ? Math.max(0, Math.round((afterWeek - base.usedWeek) * 100) / 100)
-            : null;
-          const deltaTokens = Math.max(0, (Number(entry.totalTokens) || 0) - (Number(base.totalTokens) || 0));
+        const { used5h: after5h, usedWeek: afterWeek, reset5hMs: afterReset5hMs, resetWeekMs: afterResetWeekMs } = this.extractQuotaUsedPair(freshQuota);
+        for (const { entry, base, subSum } of finishedList) {
+          const finishedAt = Date.now();
+          const d5 = this.computeWindowDelta(
+            base.used5h,
+            after5h,
+            base.reset5hMs,
+            afterReset5hMs,
+            '5h',
+            base.startedAt,
+            finishedAt
+          );
+          const dw = this.computeWindowDelta(
+            base.usedWeek,
+            afterWeek,
+            base.resetWeekMs,
+            afterResetWeekMs,
+            'weekly',
+            base.startedAt,
+            finishedAt
+          );
+          const delta5h = d5.delta;
+          const deltaWeek = dw.delta;
+          const deltaMainTokens = Math.max(0, (Number(entry.totalTokens) || 0) - (Number(base.totalTokens) || 0));
+          const deltaSubagentTokens = Math.max(0, (subSum.subagentTokensTotal || 0) - (Number(base.subagentTokens) || 0));
+          const deltaTokens = deltaMainTokens + deltaSubagentTokens;
+          const resolvedModel =
+            entry.modelLabel ||
+            this.lookupModelLabel(entry.modelEnum) ||
+            '';
+          const segId = base.segmentId || `${base.convId}:p${base.promptIndex}:${base.startedAt || finishedAt}`;
           if (delta5h !== null || deltaWeek !== null || deltaTokens > 0) {
-            this.appendTurnQuotaLog({
+            const record = {
               convId: base.convId,
               promptIndex: base.promptIndex,
+              segmentId: segId,
+              phase: base.phase || 'main',
               delta5h,
               deltaWeek,
               deltaTokens,
-              model: 'Gemini Models',
-              at: Date.now(),
+              deltaMainTokens,
+              deltaSubagentTokens,
+              hadActiveChildren: Boolean(base.hadActiveChildren || subSum.hasActiveChildren),
+              concurrentActiveConvs: Math.max(1, Number(base.maxConcurrentConvs) || 1),
+              model: resolvedModel || 'Gemini Models',
+              at: finishedAt,
               source: 'sidecar'
-            });
+            };
+            if (d5.resetOccurred) record.reset5hOccurred = true;
+            if (dw.resetOccurred) record.resetWeekOccurred = true;
+            this.appendTurnQuotaLog(record);
+            this.lastClosedPromptByConv.set(base.convId, Number(base.promptIndex) || 0);
+            const completedSummary = {
+              segmentId: segId,
+              promptIndex: base.promptIndex,
+              phase: record.phase,
+              delta5h,
+              deltaWeek,
+              deltaTokens,
+              deltaMainTokens,
+              deltaSubagentTokens,
+              hadActiveChildren: record.hadActiveChildren,
+              concurrentActiveConvs: record.concurrentActiveConvs,
+              model: record.model,
+              at: finishedAt
+            };
+            if (d5.resetOccurred) completedSummary.reset5hOccurred = true;
+            if (dw.resetOccurred) completedSummary.resetWeekOccurred = true;
+            this.lastCompletedTurnByConv.set(base.convId, completedSummary);
           }
         }
       }
@@ -6715,7 +6969,9 @@ class AgyCockpitServer {
     let waitToolName = lsWait
       ? (lsWait.toolName || lsWait.kind)
       : (waitState ? (entry.lastStepWaitToolName || '') : '');
-    let isThinking = !waitState && isEntryThinking(entry, nowMs);
+    const isMainThinking = !waitState && isEntryThinking(entry, nowMs);
+    let isThinking = isMainThinking;
+    let activeSubagentCount = 0;
     const subagents = [];
     const seen = new Set();
     for (const rawId of entry.spawnedSubagentIds || []) {
@@ -6728,11 +6984,22 @@ class AgyCockpitServer {
       const childLsWait = childLsMeta && Array.isArray(childLsMeta.waitingSteps) && childLsMeta.waitingSteps.length > 0
         ? childLsMeta.waitingSteps[0]
         : null;
+      const childLsRunning = Boolean(
+        childLsMeta && (childLsMeta.status === 'CASCADE_RUN_STATUS_RUNNING' || childLsMeta.status === 'CASCADE_RUN_STATUS_BUSY')
+      );
       const cw = childLsWait ? childLsWait.kind : getEntryWaitState(child, nowMs);
       const cwTool = childLsWait
         ? (childLsWait.toolName || childLsWait.kind)
         : (cw ? (child.lastStepWaitToolName || '') : '');
-      const ct = !cw && isEntryThinking(child, nowMs);
+      const childParkedWait = Boolean(
+        !childLsRunning &&
+        !cw &&
+        child.lastStepType === 'GENERIC' &&
+        child.lastStepIsParkedWait &&
+        child.lastStepStatus !== 'RUNNING'
+      );
+      const ct = !cw && !childParkedWait && isEntryThinking(child, nowMs);
+      if (ct || cw) activeSubagentCount += 1;
       const fallback = (child.firstPrompt || child.lastPrompt || '').split('\n')[0].trim().slice(0, 80);
       const title =
         this.customTitles.get(child.id) ||
@@ -6756,7 +7023,13 @@ class AgyCockpitServer {
         isThinking = true;
       }
     }
-    return { waitState, waitToolName, isThinking, subagents };
+    const lsHasActiveChildren = Boolean(lsMeta && lsMeta.hasActiveChildren);
+    const hasActiveChildren = activeSubagentCount > 0 || lsHasActiveChildren;
+    const effectiveActiveSubagentCount = activeSubagentCount > 0 ? activeSubagentCount : (lsHasActiveChildren ? 1 : 0);
+    if (hasActiveChildren && !waitState) {
+      isThinking = true;
+    }
+    return { waitState, waitToolName, isThinking, isMainThinking, hasActiveChildren, activeSubagentCount: effectiveActiveSubagentCount, subagents };
   }
 
   buildConversationCard(entry, globalObservedCeiling, subagentTokens) {
@@ -6806,7 +7079,7 @@ class AgyCockpitServer {
     const drift = this.gitCache.computeDriftForConversation(entry);
     const meta = this.resolveEntryDisplayMeta(entry);
 
-    const { waitState, waitToolName, isThinking, subagents } = this.resolveSubagentsState(entry);
+    const { waitState, waitToolName, isThinking, isMainThinking, hasActiveChildren, activeSubagentCount, subagents } = this.resolveSubagentsState(entry);
 
     // Blue dot rule: the last step is a finished reply (no tool calls, not RUNNING), nothing is thinking
     // or waiting, and that reply is newer than every "seen" signal. Seen is only raised by an explicit
@@ -6839,6 +7112,9 @@ class AgyCockpitServer {
       id: entry.id,
       isSubagent: !!entry.isSubagent,
       subagentTokens: subagentTokens ? (subagentTokens.get(entry.id) || 0) : 0,
+      hasActiveChildren,
+      activeSubagentCount,
+      isMainThinking,
       subagents,
       projectId: meta.projectId,
       workspacePath: meta.workspacePath,
@@ -7419,6 +7695,306 @@ class AgyCockpitServer {
     };
   }
 
+  computePromptTokenBreakdown(entry) {
+    const convId = String((entry && entry.id) || '').toLowerCase();
+    const byPromptIndex = new Map();
+    if (!convId || entry.isSubagent) return byPromptIndex;
+    const transcriptPath = path.join(this.brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+    const promptSpans = [];
+    const stepTokMap = new Map();
+    const spawnByChildId = new Map();
+
+    try {
+      if (fs.existsSync(transcriptPath)) {
+        const lines = fs.readFileSync(transcriptPath, 'utf8').split('\n');
+        let promptIdx = 0;
+        let lastParsedStep = -1;
+        let curSpan = null;
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          let obj;
+          try {
+            obj = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const type = obj.type || '';
+          const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : -1;
+          const isRepeat = stepIdx >= 0 && stepIdx === lastParsedStep;
+          const createdMs = typeof obj.created_at === 'string' ? (Date.parse(obj.created_at) || 0) : 0;
+          const content = typeof obj.content === 'string' ? obj.content : '';
+
+          if (type === 'USER_INPUT') {
+            const clean = cleanUserPrompt(content);
+            if (clean && !isSmartHandoffRequestText(clean) && !isRepeat) {
+              if (stepIdx >= 0) lastParsedStep = stepIdx;
+              promptIdx += 1;
+              curSpan = {
+                index: promptIdx,
+                startStepIndex: stepIdx,
+                startMs: createdMs,
+                mainTokens: 0,
+                checkpointTokens: 0,
+                subagentTokens: 0,
+                subagentCount: 0
+              };
+              promptSpans.push(curSpan);
+              byPromptIndex.set(promptIdx, curSpan);
+            }
+            continue;
+          }
+
+          if (type === 'PLANNER_RESPONSE') {
+            const inTok = typeof obj.input_tokens === 'number' && obj.input_tokens > 0 ? obj.input_tokens : 0;
+            const cacheTok = typeof obj.cache_read_tokens === 'number' && obj.cache_read_tokens > 0 ? obj.cache_read_tokens : 0;
+            const outTok = typeof obj.output_tokens === 'number' && obj.output_tokens > 0 ? obj.output_tokens : 0;
+            const prev = stepIdx >= 0 && stepTokMap.has(stepIdx) ? stepTokMap.get(stepIdx) : null;
+            const effIn = inTok > 0 ? inTok : (prev ? prev.inTok : 0);
+            const effCache = cacheTok > 0 ? cacheTok : (prev ? prev.cacheTok : 0);
+            const effOut = outTok > 0 ? outTok : (prev ? prev.outTok : 0);
+            if (curSpan) {
+              const prevSum = prev ? (prev.inTok + prev.cacheTok + prev.outTok) : 0;
+              const nextSum = effIn + effCache + effOut;
+              curSpan.mainTokens += Math.max(0, nextSum - prevSum);
+            }
+            if (stepIdx >= 0) {
+              stepTokMap.set(stepIdx, { inTok: effIn, cacheTok: effCache, outTok: effOut });
+              lastParsedStep = stepIdx;
+            }
+            continue;
+          }
+
+          if (type === 'CHECKPOINT' && !isRepeat) {
+            const inTok = typeof obj.input_tokens === 'number' && obj.input_tokens > 0 ? obj.input_tokens : 0;
+            const cacheTok = typeof obj.cache_read_tokens === 'number' && obj.cache_read_tokens > 0 ? obj.cache_read_tokens : 0;
+            const outTok = typeof obj.output_tokens === 'number' && obj.output_tokens > 0 ? obj.output_tokens : 0;
+            const cpSum = inTok + cacheTok + outTok;
+            if (curSpan && cpSum > 0) {
+              curSpan.checkpointTokens += cpSum;
+              curSpan.mainTokens += cpSum;
+            }
+            if (stepIdx >= 0) lastParsedStep = stepIdx;
+            continue;
+          }
+
+          if (type === 'GENERIC' && content && /conversation(?:Id|_id)/i.test(content)) {
+            const m = CHILD_CONV_RE.exec(content);
+            if (m && UUID_RE.test(m[1])) {
+              const childId = m[1].toLowerCase();
+              if (childId !== convId && !spawnByChildId.has(childId)) {
+                spawnByChildId.set(childId, { spawnStepIndex: stepIdx, spawnMs: createdMs });
+              }
+            }
+          }
+          if (stepIdx >= 0 && !isRepeat) lastParsedStep = stepIdx;
+        }
+      }
+    } catch {}
+
+    if (promptSpans.length === 0) return byPromptIndex;
+
+    const childIds = new Set();
+    for (const rawId of entry.spawnedSubagentIds || []) {
+      const id = String(rawId || '').trim().toLowerCase();
+      if (id && id !== convId) childIds.add(id);
+    }
+    const subDir = path.join(this.brainDir, convId, '.system_generated', 'subagents');
+    try {
+      if (fs.existsSync(subDir)) {
+        for (const file of fs.readdirSync(subDir)) {
+          if (!file.endsWith('.json')) continue;
+          try {
+            const meta = JSON.parse(fs.readFileSync(path.join(subDir, file), 'utf8'));
+            const id = String((meta && meta.conversationId) || file.replace(/\.json$/i, '')).trim().toLowerCase();
+            if (!id || id === convId) continue;
+            childIds.add(id);
+            if (typeof meta.spawnStepIndex === 'number') {
+              const prev = spawnByChildId.get(id) || {};
+              spawnByChildId.set(id, { ...prev, spawnStepIndex: meta.spawnStepIndex });
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    for (const id of spawnByChildId.keys()) childIds.add(id);
+
+    const resolveChildStepEntries = (childId) => {
+      const cPath = path.join(this.brainDir, childId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!fs.existsSync(cPath)) {
+        const cached = this.convCache.get(childId);
+        const fallbackTok = cached && Number(cached.totalTokens) > 0 ? Number(cached.totalTokens) || 0 : 0;
+        return fallbackTok > 0 ? [{ createdMs: 0, tokens: fallbackTok }] : [];
+      }
+      const cSteps = new Map();
+      const unindexed = [];
+      try {
+        for (const rawLine of fs.readFileSync(cPath, 'utf8').split('\n')) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          let obj;
+          try { obj = JSON.parse(line); } catch { continue; }
+          if (obj.type !== 'PLANNER_RESPONSE' && obj.type !== 'CHECKPOINT') continue;
+          const sIdx = typeof obj.step_index === 'number' ? obj.step_index : -1;
+          const inTok = Number(obj.input_tokens) > 0 ? Number(obj.input_tokens) : 0;
+          const cacheTok = Number(obj.cache_read_tokens) > 0 ? Number(obj.cache_read_tokens) : 0;
+          const outTok = Number(obj.output_tokens) > 0 ? Number(obj.output_tokens) : 0;
+          const createdMs = typeof obj.created_at === 'string' ? (Date.parse(obj.created_at) || 0) : 0;
+          if (sIdx >= 0) {
+            const prev = cSteps.get(sIdx) || { inTok: 0, cacheTok: 0, outTok: 0, createdMs: 0 };
+            cSteps.set(sIdx, {
+              inTok: inTok > 0 ? inTok : prev.inTok,
+              cacheTok: cacheTok > 0 ? cacheTok : prev.cacheTok,
+              outTok: outTok > 0 ? outTok : prev.outTok,
+              createdMs: prev.createdMs > 0 ? prev.createdMs : createdMs
+            });
+          } else {
+            const sum = inTok + cacheTok + outTok;
+            if (sum > 0) unindexed.push({ createdMs, tokens: sum });
+          }
+        }
+      } catch {}
+      const out = [];
+      for (const st of cSteps.values()) {
+        const tokens = st.inTok + st.cacheTok + st.outTok;
+        if (tokens > 0) out.push({ createdMs: st.createdMs, tokens });
+      }
+      for (const item of unindexed) out.push(item);
+      return out;
+    };
+
+    const resolveChildStartMs = (childId) => {
+      const cached = this.convCache.get(childId);
+      const cPath = path.join(this.brainDir, childId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (fs.existsSync(cPath)) {
+        try {
+          const first = fs.readFileSync(cPath, 'utf8').split('\n').find((l) => l.trim());
+          if (first) {
+            const obj = JSON.parse(first);
+            const t = typeof obj.created_at === 'string' ? (Date.parse(obj.created_at) || 0) : 0;
+            if (t > 0) return t;
+          }
+        } catch {}
+      }
+      return cached ? (Number(cached.firstActiveMs || cached.lastActiveMs) || 0) : 0;
+    };
+
+    const firstValidStartMs = promptSpans.find((sp) => sp.startMs > 0)?.startMs || 0;
+    const findSpanByMs = (tsMs) => {
+      if (!(tsMs > 0)) return null;
+      if (firstValidStartMs > 0 && tsMs < firstValidStartMs) {
+        return promptSpans[0];
+      }
+      for (let i = 0; i < promptSpans.length; i++) {
+        const sp = promptSpans[i];
+        if (!(sp.startMs > 0)) continue;
+        let nextMs = Infinity;
+        for (let j = i + 1; j < promptSpans.length; j++) {
+          if (promptSpans[j].startMs > sp.startMs) {
+            nextMs = promptSpans[j].startMs;
+            break;
+          }
+        }
+        if (tsMs >= sp.startMs && tsMs < nextMs) {
+          return sp;
+        }
+      }
+      return null;
+    };
+
+    for (const childId of childIds) {
+      const spawnMeta = spawnByChildId.get(childId) || {};
+      const spawnStep = typeof spawnMeta.spawnStepIndex === 'number' ? spawnMeta.spawnStepIndex : -1;
+      const spawnMs = Number(spawnMeta.spawnMs) || resolveChildStartMs(childId);
+      let fallbackSpan = null;
+      if (spawnStep >= 0) {
+        for (let i = 0; i < promptSpans.length; i++) {
+          const sp = promptSpans[i];
+          const nextStart = i + 1 < promptSpans.length ? promptSpans[i + 1].startStepIndex : Infinity;
+          if (sp.startStepIndex >= 0 && spawnStep >= sp.startStepIndex && spawnStep < nextStart) {
+            fallbackSpan = sp;
+            break;
+          }
+        }
+      }
+      if (!fallbackSpan && spawnMs > 0) {
+        for (let i = 0; i < promptSpans.length; i++) {
+          const sp = promptSpans[i];
+          const nextMs = i + 1 < promptSpans.length && promptSpans[i + 1].startMs > sp.startMs
+            ? promptSpans[i + 1].startMs
+            : Infinity;
+          if (sp.startMs > 0 && spawnMs >= sp.startMs - 5000 && spawnMs < nextMs) {
+            fallbackSpan = sp;
+            break;
+          }
+        }
+      }
+      if (!fallbackSpan) {
+        fallbackSpan = promptSpans[promptSpans.length - 1];
+      }
+
+      const stepEntries = resolveChildStepEntries(childId);
+      if (stepEntries.length === 0) {
+        if (fallbackSpan) fallbackSpan.subagentCount += 1;
+        continue;
+      }
+      const touchedSpans = new Set();
+      for (const st of stepEntries) {
+        const targetSpan = findSpanByMs(st.createdMs) || fallbackSpan;
+        if (targetSpan) {
+          targetSpan.subagentTokens += st.tokens;
+          touchedSpans.add(targetSpan);
+        }
+      }
+      for (const sp of touchedSpans) {
+        sp.subagentCount += 1;
+      }
+    }
+
+    return byPromptIndex;
+  }
+
+  dedupeLegacyTurnLogs(convLogs, promptSpans) {
+    const isSidecarLog = (r) => Boolean(r && (r.source === 'sidecar' || r.promptIndex));
+    const isLegacyHudLog = (r) => Boolean(r && !r.source && !r.promptIndex);
+    const sidecarByPrompt = new Map();
+    for (const r of convLogs) {
+      if (!isSidecarLog(r)) continue;
+      const pIdx = Number(r.promptIndex) || 0;
+      if (pIdx > 0) {
+        if (!sidecarByPrompt.has(pIdx)) sidecarByPrompt.set(pIdx, []);
+        sidecarByPrompt.get(pIdx).push(r);
+      }
+    }
+    const kept = [];
+    const LEGACY_DUP_WINDOW_MS = 15 * 60 * 1000;
+    for (const r of convLogs) {
+      if (!isLegacyHudLog(r)) {
+        kept.push(r);
+        continue;
+      }
+      const at = Number(r.at) || 0;
+      let matchedPromptIdx = 0;
+      for (let i = 0; i < promptSpans.length; i++) {
+        const sp = promptSpans[i];
+        if (sp.startMs > 0 && at >= sp.startMs - 5000 && at < sp.endMs) {
+          matchedPromptIdx = sp.index;
+          break;
+        }
+      }
+      const scArr = matchedPromptIdx > 0 ? (sidecarByPrompt.get(matchedPromptIdx) || []) : [];
+      if (scArr.length > 0) {
+        const hasNewSegmentFormat = scArr.some((s) => Boolean(s.segmentId));
+        const hasNearbySidecar = scArr.some((s) => Math.abs((Number(s.at) || 0) - at) <= LEGACY_DUP_WINDOW_MS);
+        if (hasNewSegmentFormat || hasNearbySidecar) {
+          continue;
+        }
+      }
+      kept.push(r);
+    }
+    return kept;
+  }
+
   handleConversationDetails(query) {
     const convId = (query.id || '').trim().toLowerCase();
     if (!UUID_RE.test(convId)) {
@@ -7429,69 +8005,94 @@ class AgyCockpitServer {
       return { status: 404, body: { error: 'Conversation not found' } };
     }
     const drift = this.gitCache.computeDriftForConversation(entry);
+    const exactBreakdown = this.computePromptTokenBreakdown(entry);
     let prompts = [...entry.prompts];
     let total5hPct = 0;
     let totalWeekPct = 0;
+    const pTimes = prompts.map((p) => {
+      const t = Date.parse(p.createdAt || '');
+      return Number.isFinite(t) ? t : 0;
+    });
+    const promptSpans = prompts.map((p, idx) => ({
+      index: Number(p.index) || 0,
+      startMs: pTimes[idx],
+      endMs: idx + 1 < pTimes.length && pTimes[idx + 1] > pTimes[idx] ? pTimes[idx + 1] : Infinity
+    }));
     try {
+      const { logPath: preferredLogPath } = this.getQuotaStoragePaths();
       const logCandidates = [
+        preferredLogPath,
         path.join(__dirname, '..', '..', 'prompt_quota_log.json'),
         path.join(os.homedir(), '.gemini', 'config', 'plugins', 'gemini-neko-cockpit', 'prompt_quota_log.json')
       ];
-      const logPath = logCandidates.find((p) => fs.existsSync(p));
+      const logPath = logCandidates.find((p) => p && fs.existsSync(p));
+      let convLogs = [];
       if (logPath) {
         const rawLog = JSON.parse(fs.readFileSync(logPath, 'utf8'));
         if (Array.isArray(rawLog)) {
-          const convLogs = rawLog
+          const rawConvLogs = rawLog
             .filter((r) => r && String(r.convId || '').toLowerCase() === convId)
             .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+          convLogs = this.dedupeLegacyTurnLogs(rawConvLogs, promptSpans);
           for (const r of convLogs) {
             if (typeof r.delta5h === 'number') total5hPct += r.delta5h;
             if (typeof r.deltaWeek === 'number') totalWeekPct += r.deltaWeek;
           }
           total5hPct = Math.round(total5hPct * 100) / 100;
           totalWeekPct = Math.round(totalWeekPct * 100) / 100;
-          const pTimes = prompts.map((p) => {
-            const t = Date.parse(p.createdAt || '');
-            return Number.isFinite(t) ? t : 0;
-          });
-          prompts = prompts.map((p, idx) => {
-            const startMs = pTimes[idx];
-            const endMs = idx + 1 < pTimes.length && pTimes[idx + 1] > startMs ? pTimes[idx + 1] : Infinity;
-            let q5 = 0;
-            let qw = 0;
-            let qTok = 0;
-            let matched = false;
-            if (startMs > 0 || p.index) {
-              for (const r of convLogs) {
-                if (r.promptIndex && p.index && Number(r.promptIndex) === Number(p.index)) {
-                  matched = true;
-                  if (typeof r.delta5h === 'number') q5 += r.delta5h;
-                  if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
-                  if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
-                  continue;
-                }
-                if (!r.promptIndex && startMs > 0) {
-                  const at = Number(r.at) || 0;
-                  if (at >= startMs - 5000 && at < endMs) {
-                    matched = true;
-                    if (typeof r.delta5h === 'number') q5 += r.delta5h;
-                    if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
-                    if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
-                  }
-                }
-              }
-            }
-            return matched
-              ? {
-                  ...p,
-                  quota5hPct: Math.round(q5 * 100) / 100,
-                  quotaWeekPct: Math.round(qw * 100) / 100,
-                  deltaTokens: qTok
-                }
-              : p;
-          });
         }
       }
+      prompts = prompts.map((p, idx) => {
+        const startMs = pTimes[idx];
+        const endMs = idx + 1 < pTimes.length && pTimes[idx + 1] > startMs ? pTimes[idx + 1] : Infinity;
+        let q5 = 0;
+        let qw = 0;
+        let qTok = 0;
+        let maxConcurrent = 1;
+        let segmentCount = 0;
+        let matched = false;
+        if (startMs > 0 || p.index) {
+          for (const r of convLogs) {
+            const isMatch =
+              (r.promptIndex && p.index && Number(r.promptIndex) === Number(p.index)) ||
+              (!r.promptIndex && startMs > 0 && (Number(r.at) || 0) >= startMs - 5000 && (Number(r.at) || 0) < endMs);
+            if (!isMatch) continue;
+            matched = true;
+            segmentCount += 1;
+            if (typeof r.delta5h === 'number') q5 += r.delta5h;
+            if (typeof r.deltaWeek === 'number') qw += r.deltaWeek;
+            if (typeof r.deltaTokens === 'number') qTok += r.deltaTokens;
+            if (Number(r.concurrentActiveConvs) > maxConcurrent) maxConcurrent = Number(r.concurrentActiveConvs);
+          }
+        }
+        const ex = exactBreakdown.get(Number(p.index) || 0) || null;
+        const mainTokens = ex ? ex.mainTokens : 0;
+        const subagentTokens = ex ? ex.subagentTokens : 0;
+        const subagentCount = ex ? ex.subagentCount : 0;
+        const exactTotalTokens = mainTokens + subagentTokens;
+        const effectiveDeltaTokens = exactTotalTokens > 0 ? exactTotalTokens : qTok;
+        return {
+          ...p,
+          ...(exactTotalTokens > 0
+            ? {
+                mainTokens,
+                subagentTokens,
+                subagentCount,
+                checkpointTokens: ex ? ex.checkpointTokens : 0,
+                deltaTokens: effectiveDeltaTokens
+              }
+            : {}),
+          ...(matched
+            ? {
+                quota5hPct: Math.round(q5 * 100) / 100,
+                quotaWeekPct: Math.round(qw * 100) / 100,
+                deltaTokens: effectiveDeltaTokens,
+                segmentCount,
+                ...(maxConcurrent > 1 ? { concurrentActiveConvs: maxConcurrent } : {})
+              }
+            : {})
+        };
+      });
     } catch {}
     return {
       status: 200,
@@ -8034,6 +8635,10 @@ class AgyCockpitServer {
             compactedPrompts: 0,
             subagentCount: 0,
             subagentTokens: 0,
+            activeSubagentCount: 0,
+            hasActiveChildren: false,
+            isMainThinking: false,
+            lastCompletedTurn: null,
             tokenBreakdown: null
           };
         } else if (!activeCard && !strictMode) {
@@ -8110,6 +8715,10 @@ class AgyCockpitServer {
           compactedPrompts: activeCard.compactedPrompts || 0,
           subagentCount: Array.isArray(activeCard.subagents) ? activeCard.subagents.length : 0,
           subagentTokens: activeCard.subagentTokens || 0,
+          activeSubagentCount: activeCard.activeSubagentCount || 0,
+          hasActiveChildren: Boolean(activeCard.hasActiveChildren),
+          isMainThinking: Boolean(activeCard.isMainThinking),
+          lastCompletedTurn: this.lastCompletedTurnByConv.get(String(activeCard.id || '').toLowerCase()) || null,
           tokenBreakdown: (gm && gm.tokenBreakdown)
             ? scaleTokenBreakdown(gm.tokenBreakdown, activeCard.currentInputTokens || 0, activeCard.currentTokens || 0)
             : null
@@ -8715,6 +9324,7 @@ module.exports = {
   resolveLanguageServerBinary,
   scanBinarySymbols,
   updateTranscriptEntry,
+  processTranscriptLine,
   classifyToolCallsWait,
   getEntryWaitState,
   isEntryThinking,

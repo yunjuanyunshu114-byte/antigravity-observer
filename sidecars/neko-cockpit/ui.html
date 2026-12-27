@@ -2941,7 +2941,12 @@
         });
         const show5h = Boolean(state.showPromptQuota5h);
         const showWeek = Boolean(state.showPromptQuotaWeek);
-        const totalConvTokens = Number(card.totalTokens) || 0;
+        const totalMainTokens = Number(card.totalTokens) || 0;
+        const totalSubTokens = Number(card.subagentTokens) || 0;
+        const totalConvTokens = totalMainTokens + totalSubTokens;
+        const convTokTitle = totalSubTokens > 0
+          ? ('总 ' + totalConvTokens.toLocaleString('en-US') + ' tok（主 ' + formatTokens(totalMainTokens) + ' + 子 ' + formatTokens(totalSubTokens) + '）')
+          : (totalConvTokens.toLocaleString('en-US') + ' tok');
         const convQuotaParts = [];
         if (show5h && typeof details.total5hPct === 'number' && details.total5hPct > 0) {
           convQuotaParts.push('5h -' + escapeHtml(String(details.total5hPct)) + '%');
@@ -2950,7 +2955,7 @@
           convQuotaParts.push('周 -' + escapeHtml(String(details.totalWeekPct)) + '%');
         }
         const convTokSummary = totalConvTokens > 0
-          ? ' · <span class="mono" title="' + escapeHtml(totalConvTokens.toLocaleString('en-US') + ' tok') + '">' + escapeHtml(formatTokens(totalConvTokens)) + '</span>'
+          ? ' · <span class="mono" title="' + escapeHtml(convTokTitle) + '">' + escapeHtml(formatTokens(totalConvTokens)) + '</span>'
           : '';
         const convQuotaLabel = convQuotaParts.length > 0
           ? ' · <span style="color:#6366f1;font-weight:600;">' + convQuotaParts.join(' ') + '</span>'
@@ -2988,7 +2993,25 @@
               leftParts.push('<span style="color:#7c3aed;font-weight:600;">周 -' + escapeHtml(String(p.quotaWeekPct)) + '%</span>');
             }
             if (typeof p.deltaTokens === 'number' && p.deltaTokens > 0) {
-              leftParts.push('<span class="mono" style="color:var(--foreground,#334155);opacity:0.78;" title="' + escapeHtml(p.deltaTokens.toLocaleString('en-US') + ' tok') + '">' + escapeHtml(formatTokens(p.deltaTokens)) + ' tok</span>');
+              const subTok = Number(p.subagentTokens) || 0;
+              const mainTok = Number(p.mainTokens) || Math.max(0, p.deltaTokens - subTok);
+              const tipParts = [p.deltaTokens.toLocaleString('en-US') + ' tok'];
+              if (subTok > 0) {
+                tipParts.push('主 ' + mainTok.toLocaleString('en-US') + ' + 子 ' + subTok.toLocaleString('en-US'));
+              }
+              if (Number(p.checkpointTokens) > 0) {
+                tipParts.push('含压缩 ' + Number(p.checkpointTokens).toLocaleString('en-US'));
+              }
+              if (Number(p.segmentCount) > 1) {
+                tipParts.push(p.segmentCount + ' 段执行');
+              }
+              const tokLabel = subTok > 0
+                ? formatTokens(p.deltaTokens) + ' tok (主 ' + formatTokens(mainTok) + ' + 子 ' + formatTokens(subTok) + ')'
+                : formatTokens(p.deltaTokens) + ' tok';
+              leftParts.push('<span class="mono" style="color:var(--foreground,#334155);opacity:0.78;" title="' + escapeHtml(tipParts.join(' · ')) + '">' + escapeHtml(tokLabel) + '</span>');
+            }
+            if (Number(p.concurrentActiveConvs) > 1) {
+              leftParts.push('<span style="color:var(--muted-foreground,#64748b);opacity:0.8;font-size:10px;" title="本轮期间有 ' + escapeHtml(String(p.concurrentActiveConvs)) + ' 个主会话并发运行，额度百分比含账号池共享消耗">池共享</span>');
             }
             if (!hasRec && (show5h || showWeek)) {
               leftParts.push('<span style="opacity:.55;">未记录</span>');
