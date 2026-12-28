@@ -21,6 +21,7 @@ const SKILL_DEST_DIR = path.join(PLUGIN_DEST_DIR, 'skills', PLUGIN_ID);
 
 const HUD_BEGIN = '// ===== GEMINI_NEKO_HUD_BEGIN =====';
 const HUD_END = '// ===== GEMINI_NEKO_HUD_END =====';
+const IS_WSL_LINUX = process.platform === 'linux' && Boolean(process.env.WSL_DISTRO_NAME);
 
 function resolveNodeExecutable() {
   const execPath = process.execPath;
@@ -28,6 +29,38 @@ function resolveNodeExecutable() {
     return execPath.replace(/\\/g, '/');
   }
   return 'node';
+}
+
+function collectWslHostResourcesCandidates() {
+  if (!IS_WSL_LINUX) return [];
+  const out = [];
+  const seen = new Set();
+  const addUserRoot = (userRoot) => {
+    if (!userRoot) return;
+    for (const appDir of ['antigravity', 'Antigravity']) {
+      const cand = path.join(userRoot, 'AppData', 'Local', 'Programs', appDir, 'resources');
+      if (seen.has(cand)) continue;
+      seen.add(cand);
+      out.push(cand);
+    }
+  };
+  const envHints = [process.env.PWD || '', process.env.PATH || ''].join(':');
+  const re = /(\/mnt\/[a-zA-Z]\/Users\/[^:/\\]+)/g;
+  let m;
+  while ((m = re.exec(envHints)) !== null) {
+    addUserRoot(m[1]);
+  }
+  try {
+    const usersRoot = '/mnt/c/Users';
+    if (fs.existsSync(usersRoot)) {
+      for (const ent of fs.readdirSync(usersRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        if (/^(All Users|Default|Default User|Public)$/i.test(ent.name)) continue;
+        addUserRoot(path.join(usersRoot, ent.name));
+      }
+    }
+  } catch {}
+  return out;
 }
 
 function resolveAntigravityResourcesDir(explicitDir) {
@@ -45,13 +78,120 @@ function resolveAntigravityResourcesDir(explicitDir) {
     candidates.push(
       '/opt/Antigravity/resources',
       '/usr/share/antigravity/resources',
-      path.join(os.homedir(), '.local', 'share', 'antigravity', 'resources')
+      path.join(os.homedir(), '.local', 'share', 'antigravity', 'resources'),
+      ...collectWslHostResourcesCandidates()
     );
   }
   for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, 'app.asar'))) return dir;
   }
   return '';
+}
+
+function resolveTargetWslDistros(args) {
+  if (process.platform !== 'win32' || args.includes('--no-wsl')) return [];
+  const idx = args.indexOf('--wsl');
+  if (idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith('--')) {
+    return [args[idx + 1].trim()].filter(Boolean);
+  }
+  const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const wslStatePath = path.join(appData, 'Antigravity', 'wsl_state.json');
+  try {
+    if (fs.existsSync(wslStatePath)) {
+      const parsed = JSON.parse(fs.readFileSync(wslStatePath, 'utf8'));
+      const distro = typeof parsed?.distro === 'string' ? parsed.distro.trim() : '';
+      if (distro) return [distro];
+    }
+  } catch {}
+  return [];
+}
+
+function windowsPathToWslPosix(winPath, distro, wslExe) {
+  const uncMatch = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(\\.*)?$/i.exec(winPath);
+  if (uncMatch) {
+    if (uncMatch[1].toLowerCase() === distro.toLowerCase()) {
+      const rest = (uncMatch[2] || '/').replace(/\\/g, '/');
+      return rest === '' ? '/' : rest;
+    }
+    return '';
+  }
+  try {
+    const out = execFileSync(wslExe, ['-d', distro, '--exec', 'wslpath', '-u', winPath], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 8000,
+      windowsHide: true
+    }).trim();
+    if (out.startsWith('/')) return out;
+  } catch {}
+  const driveMatch = /^([A-Za-z]):([\\/].*)?$/.exec(winPath);
+  if (driveMatch) {
+    const rest = (driveMatch[2] || '').replace(/\\/g, '/');
+    return `/mnt/${driveMatch[1].toLowerCase()}${rest}`;
+  }
+  return '';
+}
+
+function syncWslSidecarPlugin(distro, uninstall = false) {
+  if (process.platform !== 'win32' || !distro) return { ok: false, skipped: true };
+  const wslExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe');
+  if (!fs.existsSync(wslExe)) return { ok: false, skipped: true };
+
+  const wslSetupPath = windowsPathToWslPosix(path.join(REPO_ROOT, 'setup.cjs'), distro, wslExe);
+  if (!wslSetupPath) {
+    console.warn(`[gemini-neko-cockpit] [WARN] Could not translate setup.cjs path for WSL distro "${distro}".`);
+    return { ok: false, error: 'path-translation-failed' };
+  }
+
+  const winQuotasPath = path.join(PLUGIN_DEST_DIR, 'account_quotas.json');
+  const wslQuotasSrc = (!uninstall && fs.existsSync(winQuotasPath))
+    ? windowsPathToWslPosix(winQuotasPath, distro, wslExe)
+    : '';
+
+  const shScript = [
+    'NODE_BIN=""',
+    'for c in "$(command -v node 2>/dev/null || true)" /usr/bin/node /usr/local/bin/node "$HOME"/.nvm/versions/node/*/bin/node "$HOME"/.local/share/fnm/node-versions/*/installation/bin/node; do',
+    '  case "$c" in ""|/mnt/*) continue ;; esac',
+    '  if [ -x "$c" ]; then NODE_BIN="$c"; break; fi',
+    'done',
+    'if [ -z "$NODE_BIN" ]; then echo "__NO_WSL_NODE__"; exit 127; fi',
+    'if [ "$2" = "uninstall" ]; then',
+    '  "$NODE_BIN" "$1" --uninstall --sidecar-only',
+    'else',
+    '  "$NODE_BIN" "$1" --sidecar-only',
+    '  if [ -n "$3" ] && [ -f "$3" ] && [ ! -f "$HOME/.gemini/config/plugins/gemini-neko-cockpit/account_quotas.json" ]; then',
+    '    cp "$3" "$HOME/.gemini/config/plugins/gemini-neko-cockpit/account_quotas.json" 2>/dev/null || true',
+    '  fi',
+    'fi'
+  ].join('\n');
+
+  try {
+    const out = execFileSync(
+      wslExe,
+      ['-d', distro, '--exec', 'sh', '-c', shScript, 'sh', wslSetupPath, uninstall ? 'uninstall' : 'install', wslQuotasSrc],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 20000,
+        windowsHide: true
+      }
+    ).trim();
+    console.log(`[gemini-neko-cockpit] ${uninstall ? 'Uninstalled' : 'Synced'} WSL sidecar plugin (distro: ${distro})`);
+    if (out) {
+      for (const line of out.split(/\r?\n/)) {
+        if (line.trim()) console.log(`  [WSL:${distro}] ${line.trim()}`);
+      }
+    }
+    return { ok: true, distro };
+  } catch (err) {
+    const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
+    if (combined.includes('__NO_WSL_NODE__')) {
+      console.warn(`[gemini-neko-cockpit] [WARN] Node.js not found in WSL distro "${distro}". Install Node.js 18+ in WSL and run: node setup.cjs --sidecar-only`);
+    } else {
+      console.warn(`[gemini-neko-cockpit] [WARN] Failed to sync WSL distro "${distro}": ${(err?.stderr || err?.message || '').toString().trim().slice(0, 240)}`);
+    }
+    return { ok: false, distro };
+  }
 }
 
 function isAntigravityRunning() {
@@ -101,6 +241,7 @@ function restartRunningSidecarServer() {
     try {
       if (!fs.existsSync(fp)) continue;
       const info = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (process.platform === 'win32' && info && info.wslDistro) continue;
       const pid = Number(info && info.pid);
       if (pid > 0 && pid !== process.pid && !killedPids.has(pid)) {
         process.kill(pid, 'SIGTERM');
@@ -532,7 +673,13 @@ async function main() {
     if (fs.existsSync(PLUGIN_DEST_DIR)) {
       fs.rmSync(PLUGIN_DEST_DIR, { recursive: true, force: true });
     }
-    if (resourcesDir && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
+    if (process.platform === 'win32') {
+      for (const distro of resolveTargetWslDistros(args)) {
+        syncWslSidecarPlugin(distro, true);
+      }
+    }
+    const canTouchAsar = Boolean(resourcesDir && !args.includes('--sidecar-only') && (!IS_WSL_LINUX || explicitDir));
+    if (canTouchAsar && fs.existsSync(path.join(resourcesDir, 'app.asar'))) {
       const res = buildPatchedAsar(resourcesDir, true);
       if (res.ok) {
         const allowKill = args.includes('--kill');
@@ -563,6 +710,24 @@ async function main() {
   const sidecarRes = installSidecarPlugin();
   console.log('[gemini-neko-cockpit] Sidecar plugin installed:', sidecarRes.pluginDir);
   console.log('  Sidecar pill: [反重力观察窗](sidecar://gemini-neko-cockpit/neko-cockpit/ui.html)');
+
+  if (process.platform === 'win32') {
+    for (const distro of resolveTargetWslDistros(args)) {
+      syncWslSidecarPlugin(distro, false);
+    }
+  }
+
+  if (IS_WSL_LINUX && !explicitDir) {
+    if (resourcesDir) {
+      const hostStatus = checkAsarStatus(resourcesDir);
+      if (hostStatus.hudMainPatched && hostStatus.hudPreloadPatched) {
+        console.log('[gemini-neko-cockpit] Windows host app.asar HUD bridge detected & intact.');
+      } else {
+        console.log('[gemini-neko-cockpit] WSL sidecar installed. Run `双击安装观察窗补丁.bat` on Windows to install/update the Windows host app.asar bridge.');
+      }
+    }
+    return;
+  }
 
   if (resourcesDir && !args.includes('--sidecar-only')) {
     const built = buildPatchedAsar(resourcesDir, false);

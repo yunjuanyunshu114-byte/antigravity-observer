@@ -154,6 +154,41 @@ function resolveProjectsDir() {
   return path.join(os.homedir(), '.gemini', 'config', 'projects');
 }
 
+function resolveWslWindowsPluginDir() {
+  if (process.platform !== 'linux' || !process.env.WSL_DISTRO_NAME) return '';
+  const envDir = (process.env.AGY_WIN_PLUGIN_DIR || '').trim();
+  if (envDir && isDirectory(envDir)) return envDir;
+  const candidates = [];
+  const seen = new Set();
+  const addUserDir = (userRoot) => {
+    if (!userRoot) return;
+    const dir = path.join(userRoot, '.gemini', 'config', 'plugins', PLUGIN_ID);
+    if (seen.has(dir)) return;
+    seen.add(dir);
+    candidates.push(dir);
+  };
+  const envHints = [process.env.PWD || '', process.env.PATH || ''].join(':');
+  const re = /(\/mnt\/[a-zA-Z]\/Users\/[^:/\\]+)/g;
+  let m;
+  while ((m = re.exec(envHints)) !== null) {
+    addUserDir(m[1]);
+  }
+  try {
+    const usersRoot = '/mnt/c/Users';
+    if (isDirectory(usersRoot)) {
+      for (const ent of fs.readdirSync(usersRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        if (/^(All Users|Default|Default User|Public)$/i.test(ent.name)) continue;
+        addUserDir(path.join(usersRoot, ent.name));
+      }
+    }
+  } catch {}
+  for (const dir of candidates) {
+    if (isDirectory(dir)) return dir;
+  }
+  return '';
+}
+
 function extractProjectResourcePaths(rawProject) {
   const out = [];
   const seen = new Set();
@@ -2674,6 +2709,11 @@ function resolveLanguageServerBinary(appDataDir) {
     return '';
   }
 
+  const envAgentApi = (process.env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
+  if (envAgentApi && isFile(envAgentApi) && path.basename(envAgentApi).toLowerCase().includes('language_server')) {
+    return envAgentApi;
+  }
+
   for (const d of candidateDirs) {
     const nixBin = path.join(d, 'bin', 'agentapi');
     if (isFile(nixBin)) {
@@ -2684,6 +2724,26 @@ function resolveLanguageServerBinary(appDataDir) {
       } catch {}
     }
   }
+
+  try {
+    const serverBinRoot = path.join(os.homedir(), '.antigravity-server', 'bin');
+    if (isDirectory(serverBinRoot)) {
+      const versionBins = [];
+      for (const ent of fs.readdirSync(serverBinRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const cand = path.join(serverBinRoot, ent.name, 'language_server');
+        if (isFile(cand)) {
+          let mtimeMs = 0;
+          try { mtimeMs = fs.statSync(cand).mtimeMs || 0; } catch {}
+          versionBins.push({ cand, mtimeMs });
+        }
+      }
+      if (versionBins.length > 0) {
+        versionBins.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        return versionBins[0].cand;
+      }
+    }
+  } catch {}
 
   const linuxCandidates = [
     '/opt/Antigravity/resources/bin/language_server_linux_x64',
@@ -8622,19 +8682,41 @@ class AgyCockpitServer {
         if (addr && typeof addr === 'object') {
           this.port = addr.port;
         }
-        const infoObj = { host: BIND_HOST, port: this.port, token: this.token || null, pid: process.pid };
+        const infoObj = {
+          host: BIND_HOST,
+          port: this.port,
+          token: this.token || null,
+          pid: process.pid,
+          ...(process.platform === 'linux' && process.env.WSL_DISTRO_NAME
+            ? { wslDistro: process.env.WSL_DISTRO_NAME }
+            : {})
+        };
         try {
           writeJsonAtomic(path.join(path.dirname(this.projectsDir), 'plugins', PLUGIN_ID, 'runtime_server.json'), infoObj, 0o600);
         } catch {}
         try {
-          writeJsonAtomic(
-            this.serverInfoPath,
-            {
+          const winPluginDir = resolveWslWindowsPluginDir();
+          if (winPluginDir) {
+            const winPtrPath = path.join(winPluginDir, 'runtime_server.json');
+            const bridgeInfo = {
               host: BIND_HOST,
               port: this.port,
               token: this.token || null,
-              pid: process.pid
-            },
+              pid: null,
+              wslDistro: process.env.WSL_DISTRO_NAME,
+              wslPid: process.pid
+            };
+            try {
+              writeJsonAtomic(winPtrPath, bridgeInfo, 0o600);
+            } catch {
+              fs.writeFileSync(winPtrPath, JSON.stringify(bridgeInfo), 'utf-8');
+            }
+          }
+        } catch {}
+        try {
+          writeJsonAtomic(
+            this.serverInfoPath,
+            infoObj,
             0o600
           );
         } catch {}
@@ -8685,6 +8767,18 @@ class AgyCockpitServer {
       if (isFile(ptrPath)) {
         const ptr = JSON.parse(fs.readFileSync(ptrPath, 'utf-8'));
         if (ptr && ptr.pid === process.pid) fs.rmSync(ptrPath, { force: true });
+      }
+    } catch {}
+    try {
+      const winPluginDir = resolveWslWindowsPluginDir();
+      if (winPluginDir) {
+        const winPtrPath = path.join(winPluginDir, 'runtime_server.json');
+        if (isFile(winPtrPath)) {
+          const ptr = JSON.parse(fs.readFileSync(winPtrPath, 'utf-8'));
+          if (ptr && ptr.wslDistro === process.env.WSL_DISTRO_NAME && ptr.wslPid === process.pid) {
+            fs.rmSync(winPtrPath, { force: true });
+          }
+        }
       }
     } catch {}
     if (!this.server) return;
